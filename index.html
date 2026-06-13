@@ -1,0 +1,2128 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="theme-color" content="#F5F0EB">
+  <title>Gestionale Chiesa Evangelica di Levane</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⛪</text></svg>">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: 'Source Sans 3', sans-serif; background: #F5F0EB; overflow-x: hidden; }
+    #root { min-height: 100vh; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+
+  <script type="text/babel" data-type="module">
+    const { useState, useEffect, useCallback, useMemo } = React;
+    const { BarChart, Bar, XAxis, YAxis, Tooltip, Legend, ResponsiveContainer, Line, ComposedChart } = Recharts;
+
+
+// ===== SUPABASE (database condiviso nel cloud) =====
+const APP_REV = 1;            // Indice di revisione: aumenta a ogni aggiornamento di index.html
+const APP_REV_DATE = "13/06/2026";
+const SB_URL = "https://yaarnycezwegfswfqcth.supabase.co";
+const SB_KEY = "sb_publishable_ms4bCOhKzve8-KKZQ7FfEg_OnzKmbo9";
+const FILE_BUCKET = "bollette";
+let SB = null;
+try { if (typeof window !== "undefined" && window.supabase && SB_URL && SB_KEY) SB = window.supabase.createClient(SB_URL, SB_KEY); } catch (e) { console.error("Supabase init:", e); }
+
+// PERSISTENCE
+const KEYS = {
+  metanoData: "metano_data", metanoSettings: "metano_settings",
+  francoData: "franco_data", annalisaData: "annalisa_data",
+  users: "app_users", cultoSettings: "culto_settings", voceOptions: "voce_options",
+  bolletteData: "bollette_data",
+};
+// Verifica che il database sia raggiungibile (evita di sovrascrivere dati cloud con i default)
+async function checkConnection() {
+  if (!SB) return true; // modalità locale
+  try { const { error } = await SB.from("kv").select("key").limit(1); return !error; } catch { return false; }
+}
+async function load(key, fallback) {
+  if (SB) {
+    const { data, error } = await SB.from("kv").select("value").eq("key", key).maybeSingle();
+    if (error) throw error;
+    return (data && data.value != null) ? data.value : fallback;
+  }
+  try { const r = localStorage.getItem(key); return r ? JSON.parse(r) : fallback; } catch { return fallback; }
+}
+async function save(key, value) {
+  if (SB) {
+    const { error } = await SB.from("kv").upsert({ key, value, updated_at: new Date().toISOString() });
+    if (error) console.error("save:", error);
+    return;
+  }
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { console.error(e); }
+}
+
+// FILE STORAGE (Supabase Storage in cloud, oppure IndexedDB in locale)
+const FILE_DB = "gestionale_files", FILE_STORE = "files";
+function openFileDB() {
+  return new Promise((resolve, reject) => {
+    try {
+      const req = indexedDB.open(FILE_DB, 1);
+      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains(FILE_STORE)) req.result.createObjectStore(FILE_STORE); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    } catch (e) { reject(e); }
+  });
+}
+async function fileSave(id, blob) {
+  if (SB) {
+    const { error } = await SB.storage.from(FILE_BUCKET).upload(id, blob, { upsert: true, contentType: blob.type || "application/octet-stream" });
+    if (error) throw error;
+    return true;
+  }
+  const db = await openFileDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FILE_STORE, "readwrite");
+    tx.objectStore(FILE_STORE).put(blob, id);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function fileGet(id) {
+  if (SB) {
+    try { const { data, error } = await SB.storage.from(FILE_BUCKET).download(id); if (error) throw error; return data; } catch (e) { console.error(e); return null; }
+  }
+  try {
+    const db = await openFileDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction(FILE_STORE, "readonly");
+      const r = tx.objectStore(FILE_STORE).get(id);
+      r.onsuccess = () => resolve(r.result || null);
+      r.onerror = () => resolve(null);
+    });
+  } catch { return null; }
+}
+async function fileDelete(id) {
+  if (SB) {
+    try { await SB.storage.from(FILE_BUCKET).remove([id]); return true; } catch { return false; }
+  }
+  try {
+    const db = await openFileDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction(FILE_STORE, "readwrite");
+      tx.objectStore(FILE_STORE).delete(id);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+  } catch { return false; }
+}
+async function fileOpen(id, fileName) {
+  // Apri la finestra SUBITO (sincrono) per non perdere il gesto utente ed evitare il blocco popup
+  const win = window.open("", "_blank");
+  let blob = null;
+  try { blob = await fileGet(id); } catch { blob = null; }
+  if (!blob) {
+    if (win && !win.closed) win.close();
+    alert("File non trovato. Potrebbe essere stato caricato su un altro dispositivo/browser.");
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  if (win && !win.closed) {
+    win.location.href = url;
+  } else {
+    // Fallback se il popup è stato bloccato: scarica il file
+    const a = document.createElement("a");
+    a.href = url; a.download = fileName || "allegato";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// PALETTE
+const P = {
+  bg: "#F5F0EB", card: "#FFFFFF", cardAlt: "#FAFAF7",
+  primary: "#4A7B5E", primaryDark: "#3A6249", primaryLight: "#E4F0E8",
+  second: "#4A6FA5", secondDark: "#385A8A", secondLight: "#E4EDF7",
+  accent: "#C4915E", accentLight: "#FFF3E6",
+  blue: "#5881A6", blueLight: "#EBF2F8",
+  purple: "#7B6B8A", purpleLight: "#F3EFF6",
+  text: "#2C2C2C", textMuted: "#7A7A7A", textLight: "#A0A0A0",
+  border: "#E5E0DA", danger: "#C0564F", dangerLight: "#FDEEEE",
+  white: "#FFFFFF", success: "#5B8A6A", successLight: "#E8F5EB",
+  shadow: "0 2px 12px rgba(0,0,0,0.06)", shadowLg: "0 8px 32px rgba(0,0,0,0.08)",
+};
+const baseBtn = { border: "none", borderRadius: 8, padding: "10px 20px", fontSize: 14, fontWeight: 600, cursor: "pointer", transition: "all 0.2s", fontFamily: "'Source Sans 3', sans-serif" };
+const fmt = (n, d = 2) => { if (n == null || isNaN(n) || !isFinite(n)) return "—"; return n.toLocaleString("it-IT", { minimumFractionDigits: d, maximumFractionDigits: d }); };
+const fmtEur = (n) => (n == null || isNaN(n) || !isFinite(n)) ? "—" : fmt(n) + " \u20AC";
+
+// RESPONSIVE
+function useIsMobile(breakpoint = 768) {
+  const [isMobile, setIsMobile] = useState(window.innerWidth < breakpoint);
+  useEffect(() => {
+    const h = () => setIsMobile(window.innerWidth < breakpoint);
+    window.addEventListener("resize", h);
+    return () => window.removeEventListener("resize", h);
+  }, [breakpoint]);
+  return isMobile;
+}
+
+// ICONS
+const Ic = ({ d, size = 20, color = P.textMuted, style = {} }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, ...style }}><path d={d} /></svg>
+);
+const ICONS = {
+  flame: "M12 2c.5 3-2 5-2 8a4 4 0 0 0 8 0c0-3-1.5-4-2-5-.5 2-2 3-4 3s-2.5-2-2-4l2-2z",
+  plus: "M12 5v14M5 12h14",
+  save: "M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z M17 21v-8H7v8 M7 3v5h8",
+  x: "M18 6L6 18M6 6l12 12",
+  gas: "M12 2c.5 3-2 5-2 8a4 4 0 0 0 8 0c0-3-1.5-4-2-5-.5 2-2 3-4 3s-2.5-2-2-4l2-2z",
+  wallet: "M21 12V7H5a2 2 0 0 1 0-4h14v4 M3 5v14a2 2 0 0 0 2 2h16v-5 M18 12a1 1 0 1 0 0 2 1 1 0 0 0 0-2z",
+  heart: "M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z",
+  chart: "M18 20V10M12 20V4M6 20v-6",
+  transfer: "M7 17l-4-4 4-4M17 7l4 4-4 4M3 13h18M21 11H3",
+  settings: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
+  home: "M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M9 22V12h6v10",
+  users: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2 M9 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M23 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
+  bolt: "M13 2L3 14h9l-1 8 10-12h-9l1-8z",
+  drop: "M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z",
+  doc: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M16 13H8 M16 17H8 M10 9H8",
+  receipt: "M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z M8 7h8 M8 11h8 M8 15h5",
+  upload: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12",
+  download: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3",
+  eye: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+};
+
+// INITIAL DATA
+const METANO_INIT = [
+  { id: 1, anno: 2025, periodo: "Gennaio - Febbraio", dataLettura: "2025-02-28", letturaA: 11687.20, numFattura: "", consumoTotale: 201, importoTotale: 292.63 },
+  { id: 2, anno: 2025, periodo: "Marzo - Aprile", dataLettura: "2025-04-30", letturaA: 11834.31, numFattura: "", consumoTotale: 176, importoTotale: 291.38 },
+  { id: 3, anno: 2025, periodo: "Maggio - Giugno", dataLettura: "2025-06-30", letturaA: 11863.30, numFattura: "", consumoTotale: 87, importoTotale: 161.93 },
+  { id: 4, anno: 2025, periodo: "Luglio - Agosto", dataLettura: "2025-08-31", letturaA: 11867.78, numFattura: "", consumoTotale: 37, importoTotale: 94.48 },
+  { id: 5, anno: 2025, periodo: "Settembre - Ottobre", dataLettura: "2025-10-31", letturaA: 11923.00, numFattura: "", consumoTotale: 65, importoTotale: 111.86 },
+  { id: 6, anno: 2025, periodo: "Novembre - Dicembre", dataLettura: "2025-12-31", letturaA: 12035.90, numFattura: "5404071435", consumoTotale: 244, importoTotale: 366.57 },
+];
+const DEFAULT_METANO_SETTINGS = {
+  labels: { pageTitle: "Ripartizione Gas Adunanza Levane", entityA: "Adunanza", entityB: "Abitazione", unit: "MC", currency: "\u20AC" },
+  periods: ["Gennaio - Febbraio", "Marzo - Aprile", "Maggio - Giugno", "Luglio - Agosto", "Settembre - Ottobre", "Novembre - Dicembre"],
+  formulas: { consumoA: "letturaAttuale - letturaPrecedente", consumoB: "consumoTotale - consumoA", prezzoUnitario: "importoTotale / consumoTotale", costoA: "consumoA * prezzoUnitario", costoB: "importoTotale - costoA" },
+  consumoInizialeA: 156.51,
+};
+const DEFAULT_CULTO_SETTINGS = {
+  cultiAnno: [
+    { id: 1, nome: "Culto Generale 1", data: "2025-04-15", partecipanti: 0 },
+    { id: 2, nome: "Culto Generale 2", data: "2025-08-15", partecipanti: 0 },
+    { id: 3, nome: "Culto Generale 3", data: "2025-12-15", partecipanti: 0 },
+  ],
+  voceDefault: "Culto Generale",
+};
+const DEFAULT_VOCE = ["Culto Generale", "Pulizia", "Utenze", "Manutenzione Ordinaria", "Manutenzione Straordinaria", "Offerte e Donazioni", "Anticipi e Rimborsi", "Trasferimento", "Altro"];
+
+// SHARED COMPONENTS
+function Modal({ open, onClose, title, children }) {
+  const mob = useIsMobile();
+  if (!open) return null;
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", display: "flex", alignItems: mob ? "flex-end" : "center", justifyContent: "center", zIndex: 1000, backdropFilter: "blur(4px)" }} onClick={onClose}>
+      <div style={{ background: P.white, borderRadius: mob ? "18px 18px 0 0" : 18, padding: mob ? "22px 18px 28px" : "28px 32px", width: mob ? "100%" : 480, maxWidth: "100%", maxHeight: mob ? "92vh" : "85vh", overflowY: "auto", boxShadow: P.shadowLg }} onClick={e => e.stopPropagation()}>
+        {mob && <div style={{ width: 36, height: 4, borderRadius: 2, background: P.border, margin: "0 auto 14px" }} />}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+          <h3 style={{ margin: 0, fontSize: mob ? 16 : 18, fontFamily: "'Playfair Display', serif", color: P.text }}>{title}</h3>
+          <button onClick={onClose} style={{ ...baseBtn, background: P.bg, padding: 8, borderRadius: "50%", lineHeight: 0 }}><Ic d={ICONS.x} size={16} color={P.textMuted} /></button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+const Label = ({ children }) => <label style={{ fontSize: 12, fontWeight: 600, color: P.textMuted, marginBottom: 3, display: "block", textTransform: "uppercase", letterSpacing: "0.5px" }}>{children}</label>;
+const Input = (props) => {
+  const { style: xs, ...rest } = props;
+  return <input {...rest} style={{ width: "100%", padding: "10px 12px", border: `1.5px solid ${P.border}`, borderRadius: 8, fontSize: 14, fontFamily: "'Source Sans 3',sans-serif", outline: "none", boxSizing: "border-box", transition: "border 0.2s", ...(xs || {}) }} />;
+};
+const Select = ({ value, onChange, options, style: xs }) => (
+  <select value={value} onChange={onChange} style={{ width: "100%", padding: "10px 12px", border: `1.5px solid ${P.border}`, borderRadius: 8, fontSize: 14, fontFamily: "'Source Sans 3',sans-serif", outline: "none", boxSizing: "border-box", background: P.white, ...(xs || {}) }}>
+    {options.map(o => <option key={typeof o === "string" ? o : o.value} value={typeof o === "string" ? o : o.value}>{typeof o === "string" ? o : o.label}</option>)}
+  </select>
+);
+function BalanceCard({ label, amount, color, bg }) {
+  const mob = useIsMobile();
+  return (
+    <div style={{ background: bg, borderRadius: mob ? 10 : 14, padding: mob ? "12px 14px" : "18px 22px", border: `1px solid ${color}33` }}>
+      <div style={{ fontSize: mob ? 10 : 12, fontWeight: 700, color, textTransform: "uppercase", letterSpacing: "0.5px" }}>{label}</div>
+      <div style={{ fontSize: mob ? 20 : 28, fontWeight: 700, color, marginTop: mob ? 3 : 6 }}>{fmtEur(amount)}</div>
+    </div>
+  );
+}
+
+// LOGIN
+const DEFAULT_USERS = {
+  admins: [
+    { username: "", password: "", email: "", nome: "", registered: false },
+    { username: "", password: "", email: "", nome: "", registered: false },
+    { username: "", password: "", email: "", nome: "", registered: false },
+  ],
+  viewer: { username: "chiesa", password: "levane2025", label: "Utente Visualizzazione" },
+  registrationCode: "levane2025admin",
+};
+
+function LoginScreen({ onLogin }) {
+  const mob = useIsMobile();
+  const [mode, setMode] = useState("login"); // login, register, reset
+  const [user, setUser] = useState("");
+  const [pass, setPass] = useState("");
+  const [error, setError] = useState("");
+  const [successMsg, setSuccessMsg] = useState("");
+
+  // Registration state
+  const [regCode, setRegCode] = useState("");
+  const [regNome, setRegNome] = useState("");
+  const [regUser, setRegUser] = useState("");
+  const [regEmail, setRegEmail] = useState("");
+  const [regPass, setRegPass] = useState("");
+  const [regPass2, setRegPass2] = useState("");
+  const [regMsg, setRegMsg] = useState("");
+  const [slotsLeft, setSlotsLeft] = useState(3);
+
+  // Reset state
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetStep, setResetStep] = useState(1);
+  const [resetAdmin, setResetAdmin] = useState(null);
+  const [newPass, setNewPass] = useState("");
+  const [newPass2, setNewPass2] = useState("");
+  const [resetMsg, setResetMsg] = useState("");
+
+  useEffect(() => { (async () => {
+    const users = await load(KEYS.users, DEFAULT_USERS);
+    setSlotsLeft(users.admins.filter(a => !a.registered).length);
+  })(); }, [mode]);
+
+  const handleLogin = async () => {
+    setError("");
+    const users = await load(KEYS.users, DEFAULT_USERS);
+    const admin = users.admins.find(a => a.registered && a.username === user && a.password === pass);
+    if (admin) return onLogin({ username: admin.username, role: "admin", nome: admin.nome });
+    if (users.viewer.username === user && users.viewer.password === pass) return onLogin({ username: users.viewer.username, role: "viewer", nome: users.viewer.label });
+    setError("Credenziali non valide");
+  };
+
+  const handleRegister = async () => {
+    setRegMsg("");
+    const users = await load(KEYS.users, DEFAULT_USERS);
+    if (regCode !== users.registrationCode) { setRegMsg("Codice di registrazione non valido"); return; }
+    if (!regNome.trim()) { setRegMsg("Inserisci il tuo nome"); return; }
+    if (!regUser.trim()) { setRegMsg("Inserisci un username"); return; }
+    if (!regEmail.trim() || !regEmail.includes("@")) { setRegMsg("Inserisci un'email valida"); return; }
+    if (regPass.length < 6) { setRegMsg("La password deve avere almeno 6 caratteri"); return; }
+    if (regPass !== regPass2) { setRegMsg("Le password non corrispondono"); return; }
+    const allUsernames = [...users.admins.filter(a => a.registered).map(a => a.username), users.viewer.username];
+    if (allUsernames.includes(regUser.trim())) { setRegMsg("Username già in uso"); return; }
+    const allEmails = users.admins.filter(a => a.registered && a.email).map(a => a.email.toLowerCase());
+    if (allEmails.includes(regEmail.trim().toLowerCase())) { setRegMsg("Email già associata a un altro admin"); return; }
+    const freeIdx = users.admins.findIndex(a => !a.registered);
+    if (freeIdx === -1) { setRegMsg("Tutti e 3 i posti admin sono già occupati"); return; }
+    users.admins[freeIdx] = { username: regUser.trim(), password: regPass, email: regEmail.trim(), nome: regNome.trim(), registered: true };
+    await save(KEYS.users, users);
+    setMode("login"); setUser(regUser.trim()); setPass("");
+    setRegCode(""); setRegNome(""); setRegUser(""); setRegEmail(""); setRegPass(""); setRegPass2("");
+    setSuccessMsg("Registrazione completata! Accedi con le tue credenziali.");
+  };
+
+  const handleResetFind = async () => {
+    setResetMsg("");
+    if (!resetEmail.trim()) { setResetMsg("Inserisci la tua email"); return; }
+    const users = await load(KEYS.users, DEFAULT_USERS);
+    const admin = users.admins.find(a => a.registered && a.email && a.email.toLowerCase() === resetEmail.trim().toLowerCase());
+    if (!admin) { setResetMsg("Nessun amministratore associato a questa email."); return; }
+    setResetAdmin(admin);
+    setResetStep(2);
+  };
+
+  const handleResetSave = async () => {
+    setResetMsg("");
+    if (newPass.length < 6) { setResetMsg("La password deve avere almeno 6 caratteri"); return; }
+    if (newPass !== newPass2) { setResetMsg("Le password non corrispondono"); return; }
+    const users = await load(KEYS.users, DEFAULT_USERS);
+    users.admins = users.admins.map(a => a.username === resetAdmin.username ? { ...a, password: newPass } : a);
+    await save(KEYS.users, users);
+    setMode("login"); setResetStep(1); setResetEmail(""); setNewPass(""); setNewPass2(""); setResetAdmin(null);
+    setUser(resetAdmin.username); setPass("");
+    setSuccessMsg("Password aggiornata! Accedi con la nuova password.");
+  };
+
+  const switchMode = (m) => { setMode(m); setError(""); setSuccessMsg(""); setRegMsg(""); setResetMsg(""); setResetStep(1); };
+
+  const inputStyle = { width: "100%", padding: "10px 12px", border: `1.5px solid ${P.border}`, borderRadius: 8, fontSize: 14, fontFamily: "'Source Sans 3',sans-serif", outline: "none", boxSizing: "border-box" };
+
+  return (
+    <div style={{ minHeight: "100vh", background: `linear-gradient(160deg, ${P.primaryDark} 0%, ${P.primary} 50%, ${P.accent} 100%)`, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Source Sans 3', sans-serif" }}>
+      <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@300;400;600;700&family=Playfair+Display:wght@600;700&family=Source+Code+Pro:wght@400;500&display=swap" rel="stylesheet" />
+      <div style={{ background: P.white, borderRadius: 20, padding: mob ? "36px 22px" : "48px 40px", width: mob ? "92%" : 420, maxWidth: 420, boxShadow: P.shadowLg }}>
+        <div style={{ textAlign: "center", marginBottom: 28 }}>
+          <div style={{ width: 64, height: 64, borderRadius: 16, background: P.primaryLight, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 16px" }}>
+            <Ic d={ICONS.flame} size={32} color={P.primary} />
+          </div>
+          <h1 style={{ fontFamily: "'Playfair Display', serif", fontSize: 22, color: P.text, margin: 0 }}>Chiesa Evangelica</h1>
+          <p style={{ color: P.textMuted, fontSize: 14, margin: "4px 0 0" }}>Gestionale di Levane</p>
+        </div>
+
+        {/* ─── LOGIN ─── */}
+        {mode === "login" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <Input placeholder="Username" value={user} onChange={e => setUser(e.target.value)} onKeyDown={e => e.key === "Enter" && handleLogin()} />
+            <input type="password" placeholder="Password" value={pass} onChange={e => setPass(e.target.value)} onKeyDown={e => e.key === "Enter" && handleLogin()} style={inputStyle} />
+            {error && <p style={{ color: P.danger, fontSize: 13, margin: 0, textAlign: "center" }}>{error}</p>}
+            {successMsg && <p style={{ color: P.success, fontSize: 13, margin: 0, textAlign: "center" }}>{successMsg}</p>}
+            <button onClick={handleLogin} style={{ ...baseBtn, background: P.primary, color: P.white, padding: 13, fontSize: 15, borderRadius: 10, marginTop: 4 }}>Accedi</button>
+            <div style={{ display: "flex", justifyContent: "space-between", marginTop: 8 }}>
+              <button onClick={() => switchMode("reset")} style={{ background: "none", border: "none", color: P.second, fontSize: 13, cursor: "pointer", textDecoration: "underline" }}>
+                Password dimenticata?
+              </button>
+              {slotsLeft > 0 && (
+                <button onClick={() => switchMode("register")} style={{ background: "none", border: "none", color: P.primary, fontSize: 13, cursor: "pointer", textDecoration: "underline", fontWeight: 600 }}>
+                  Registrati come Admin
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ─── REGISTRAZIONE ─── */}
+        {mode === "register" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ background: P.primaryLight, borderRadius: 10, padding: 14, fontSize: 13, color: P.primaryDark }}>
+              <strong>Registrazione Amministratore</strong> ({slotsLeft} {slotsLeft === 1 ? "posto disponibile" : "posti disponibili"} su 3)
+              <br />Serve il codice di registrazione fornito dalla chiesa.
+            </div>
+            <div><Label>Codice di Registrazione</Label><input type="password" value={regCode} onChange={e => setRegCode(e.target.value)} style={inputStyle} placeholder="Codice segreto" /></div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div><Label>Nome e Cognome</Label><Input value={regNome} onChange={e => setRegNome(e.target.value)} placeholder="Mario Rossi" /></div>
+              <div><Label>Username</Label><Input value={regUser} onChange={e => setRegUser(e.target.value)} placeholder="mrossi" /></div>
+            </div>
+            <div><Label>Email</Label><Input type="email" value={regEmail} onChange={e => setRegEmail(e.target.value)} placeholder="mario@email.com" /></div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div><Label>Password</Label><input type="password" value={regPass} onChange={e => setRegPass(e.target.value)} style={inputStyle} placeholder="Min. 6 caratteri" /></div>
+              <div><Label>Conferma Password</Label><input type="password" value={regPass2} onChange={e => setRegPass2(e.target.value)} onKeyDown={e => e.key === "Enter" && handleRegister()} style={inputStyle} placeholder="Ripeti" /></div>
+            </div>
+            {regMsg && <p style={{ color: P.danger, fontSize: 13, margin: 0, textAlign: "center" }}>{regMsg}</p>}
+            <button onClick={handleRegister} style={{ ...baseBtn, background: P.primary, color: P.white, padding: 12, fontSize: 14, borderRadius: 10 }}>Completa Registrazione</button>
+            <button onClick={() => switchMode("login")} style={{ background: "none", border: "none", color: P.textMuted, fontSize: 13, cursor: "pointer", marginTop: 2 }}>
+              {"\u2190 Torna al login"}
+            </button>
+          </div>
+        )}
+
+        {/* ─── RESET PASSWORD ─── */}
+        {mode === "reset" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {resetStep === 1 && (<>
+              <p style={{ fontSize: 14, color: P.text, margin: 0 }}>Inserisci l'email associata al tuo account amministratore:</p>
+              <Input placeholder="Email" type="email" value={resetEmail} onChange={e => setResetEmail(e.target.value)} onKeyDown={e => e.key === "Enter" && handleResetFind()} />
+              {resetMsg && <p style={{ color: P.danger, fontSize: 13, margin: 0, textAlign: "center" }}>{resetMsg}</p>}
+              <button onClick={handleResetFind} style={{ ...baseBtn, background: P.second, color: P.white, padding: 12, fontSize: 14, borderRadius: 10 }}>Verifica Email</button>
+            </>)}
+            {resetStep === 2 && (<>
+              <div style={{ background: P.successLight, borderRadius: 10, padding: 14, fontSize: 13, color: P.success }}>
+                Email verificata! Account: <strong>{resetAdmin.nome}</strong> ({resetAdmin.username})
+              </div>
+              <div><Label>Nuova Password</Label><input type="password" value={newPass} onChange={e => setNewPass(e.target.value)} style={inputStyle} placeholder="Almeno 6 caratteri" /></div>
+              <div><Label>Conferma Password</Label><input type="password" value={newPass2} onChange={e => setNewPass2(e.target.value)} onKeyDown={e => e.key === "Enter" && handleResetSave()} style={inputStyle} placeholder="Ripeti la password" /></div>
+              {resetMsg && <p style={{ color: P.danger, fontSize: 13, margin: 0, textAlign: "center" }}>{resetMsg}</p>}
+              <button onClick={handleResetSave} style={{ ...baseBtn, background: P.primary, color: P.white, padding: 12, fontSize: 14, borderRadius: 10 }}>Salva Nuova Password</button>
+            </>)}
+            <button onClick={() => switchMode("login")} style={{ background: "none", border: "none", color: P.textMuted, fontSize: 13, cursor: "pointer", marginTop: 4 }}>
+              {"\u2190 Torna al login"}
+            </button>
+          </div>
+        )}
+        <div style={{ textAlign: "center", marginTop: 22, fontSize: 11, color: P.textLight }}>
+          Revisione {APP_REV} · {APP_REV_DATE}
+        </div>
+      </div>
+    </div>
+  );
+}
+function calcMetanoRow(row, prev, consumoInizialeA) {
+  const consumoA = prev ? (row.letturaA - prev.letturaA) : (consumoInizialeA || 0);
+  const consumoB = row.consumoTotale - consumoA;
+  const prezzoUnit = row.consumoTotale > 0 ? row.importoTotale / row.consumoTotale : 0;
+  return { consumoA, consumoB, prezzoUnit, costoA: consumoA * prezzoUnit, costoB: row.importoTotale - consumoA * prezzoUnit };
+}
+
+function MetanoPage({ data, setData, settings, setSettings, isAdmin }) {
+  const mob = useIsMobile();
+  const [subTab, setSubTab] = useState("riepilogo");
+  const [showForm, setShowForm] = useState(false);
+  const [editId, setEditId] = useState(null);
+  const [showDetail, setShowDetail] = useState(false);
+  const [deleteConfirmId, setDeleteConfirmId] = useState(null);
+  const emptyRow = { anno: new Date().getFullYear(), periodo: settings.periods[0], dataLettura: "", letturaA: "", numFattura: "", consumoTotale: "", importoTotale: "" };
+  const [form, setForm] = useState(emptyRow);
+  const [localSettings, setLocalSettings] = useState(JSON.parse(JSON.stringify(settings)));
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => { setLocalSettings(JSON.parse(JSON.stringify(settings))); }, [settings]);
+  const openEdit = (row) => { setForm({ ...row }); setEditId(row.id); setShowForm(true); };
+  const openNew = () => { setForm(emptyRow); setEditId(null); setShowForm(true); };
+
+  const handleSave = () => {
+    const nr = { ...form, letturaA: parseFloat(form.letturaA) || 0, consumoTotale: parseFloat(form.consumoTotale) || 0, importoTotale: parseFloat(form.importoTotale) || 0, anno: parseInt(form.anno) || new Date().getFullYear() };
+    let nd;
+    if (editId) { nd = data.map(r => r.id === editId ? { ...nr, id: editId } : r); }
+    else { nr.id = Date.now(); nd = [...data, nr]; }
+    nd.sort((a, b) => a.anno !== b.anno ? a.anno - b.anno : settings.periods.indexOf(a.periodo) - settings.periods.indexOf(b.periodo));
+    setData(nd); setShowForm(false); setEditId(null); setForm(emptyRow);
+  };
+  const doDelete = (id) => { setData(data.filter(r => r.id !== id)); setDeleteConfirmId(null); };
+  const saveSettings = () => { setSettings(localSettings); setSaved(true); setTimeout(() => setSaved(false), 2000); };
+
+  const years = [...new Set(data.map(r => r.anno))].sort();
+  const currentYear = new Date().getFullYear();
+  const defaultYear = years.includes(currentYear) ? currentYear : years[years.length - 1] || currentYear;
+  const [selYear, setSelYear] = useState(defaultYear);
+  const yearData = data.filter(r => r.anno === selYear);
+  const prevLast = data.filter(r => r.anno < selYear).slice(-1)[0];
+  const rows = yearData.map((row, i) => ({ ...row, ...calcMetanoRow(row, i === 0 ? prevLast : yearData[i - 1], settings.consumoInizialeA) }));
+  const totals = rows.reduce((a, r) => ({ consumoA: a.consumoA + r.consumoA, consumoTotale: a.consumoTotale + r.consumoTotale, consumoB: a.consumoB + r.consumoB, importoTotale: a.importoTotale + r.importoTotale, costoA: a.costoA + r.costoA, costoB: a.costoB + r.costoB }), { consumoA: 0, consumoTotale: 0, consumoB: 0, importoTotale: 0, costoA: 0, costoB: 0 });
+
+  // Chart data - short period labels
+  const chartData = rows.map(r => {
+    const parts = r.periodo.split(" - ");
+    const shortLabel = parts.map(p => p.slice(0, 3)).join("-");
+    return { name: shortLabel, periodo: r.periodo, [settings.labels.entityA]: Math.round(r.costoA * 100) / 100, [settings.labels.entityB]: Math.round(r.costoB * 100) / 100, totale: Math.round(r.importoTotale * 100) / 100 };
+  });
+
+  // Compute average across all years for each period slot
+  const allNonBase = data;
+  const avgByPeriod = {};
+  settings.periods.forEach(per => {
+    const matching = [];
+    const allYearsCalc = [...new Set(allNonBase.map(r => r.anno))];
+    allYearsCalc.forEach(y => {
+      const yData = allNonBase.filter(r => r.anno === y);
+      const prev = allNonBase.filter(r => r.anno < y).slice(-1)[0];
+      yData.forEach((row, i) => {
+        if (row.periodo === per) {
+          const calc = calcMetanoRow(row, i === 0 ? prev : yData[i - 1], settings.consumoInizialeA);
+          matching.push(row.importoTotale);
+        }
+      });
+    });
+    if (matching.length > 0) avgByPeriod[per] = matching.reduce((s, v) => s + v, 0) / matching.length;
+  });
+  const chartDataWithAvg = chartData.map(d => {
+    const fullPeriod = rows.find(r => r.periodo.split(" - ").map(p => p.slice(0, 3)).join("-") === d.name);
+    return { ...d, media: fullPeriod ? Math.round((avgByPeriod[fullPeriod.periodo] || 0) * 100) / 100 : 0 };
+  });
+
+  const [showReport, setShowReport] = useState(false);
+  const [reportPeriod, setReportPeriod] = useState(rows.length > 0 ? rows[rows.length - 1].periodo : "");
+  const [pdfLoading, setPdfLoading] = useState(false);
+
+  const generatePDF = () => {
+    const r = rows.find(x => x.periodo === reportPeriod);
+    if (!r) return;
+    setPdfLoading(true);
+    try {
+      // Approximate Helvetica glyph widths (per 1000 units)
+      const HW = {0:278,32:278,33:278,34:355,35:556,36:556,37:889,38:667,39:191,40:333,41:333,42:389,43:584,44:278,45:333,46:278,47:278,48:556,49:556,50:556,51:556,52:556,53:556,54:556,55:556,56:556,57:556,58:278,59:278,60:584,61:584,62:584,63:556,64:1015,65:667,66:667,67:722,68:722,69:667,70:611,71:778,72:722,73:278,74:500,75:667,76:556,77:833,78:722,79:778,80:667,81:778,82:722,83:667,84:611,85:722,86:667,87:944,88:667,89:667,90:611,91:278,92:278,93:278,94:469,95:556,96:333,97:556,98:556,99:500,100:556,101:556,102:278,103:556,104:556,105:222,106:222,107:500,108:222,109:833,110:556,111:556,112:556,113:556,114:333,115:500,116:278,117:556,118:500,119:722,120:500,121:500,122:500};
+      const HWB = {0:278,32:278,33:333,34:474,35:556,36:556,37:889,38:722,39:238,40:333,41:333,42:389,43:584,44:278,45:333,46:278,47:278,48:556,49:556,50:556,51:556,52:556,53:556,54:556,55:556,56:556,57:556,58:333,59:333,60:584,61:584,62:584,63:611,64:975,65:722,66:722,67:722,68:722,69:667,70:611,71:778,72:722,73:278,74:556,75:722,76:611,77:833,78:722,79:778,80:667,81:778,82:722,83:667,84:611,85:722,86:667,87:944,88:667,89:667,90:611,91:333,92:278,93:333,94:584,95:556,96:333,97:556,98:611,99:556,100:611,101:556,102:333,103:611,104:611,105:278,106:278,107:556,108:278,109:889,110:611,111:611,112:611,113:611,114:389,115:556,116:333,117:611,118:556,119:778,120:556,121:556,122:500};
+
+      const enc = (str) => {
+        const map = {"\u00E0":"\xe0","\u00E8":"\xe8","\u00E9":"\xe9","\u00F2":"\xf2","\u00F9":"\xf9","\u00EC":"\xec","\u00C0":"\xc0","\u00C8":"\xc8","\u00C9":"\xc9","\u2014":"\x97","\u20AC":"\x80","\u00AB":"\xab","\u00BB":"\xbb"};
+        let out = "";
+        for (const ch of str) out += map[ch] || ch;
+        return out;
+      };
+      const esc = (s) => {
+        let out = "";
+        for (let i = 0; i < s.length; i++) {
+          const c = s.charCodeAt(i);
+          if (c === 40) out += "\\(";
+          else if (c === 41) out += "\\)";
+          else if (c === 92) out += "\\\\";
+          else if (c > 127) out += "\\" + c.toString(8).padStart(3, "0");
+          else out += s[i];
+        }
+        return out;
+      };
+      const measure = (text, size, bold) => {
+        const tbl = bold ? HWB : HW;
+        let w = 0;
+        const encoded = enc(text);
+        for (let i = 0; i < encoded.length; i++) {
+          const cc = encoded.charCodeAt(i);
+          w += (tbl[cc] || 556);
+        }
+        return w * size / 1000;
+      };
+
+      const pageW = 595.28, pageH = 841.89;
+      const mx = 65;
+      let s = "";
+
+      const txt = (text, x, y, size, bold, cr, cg, cb) => {
+        const font = bold ? "F2" : "F1";
+        s += `BT /${font} ${size} Tf ${(cr/255).toFixed(3)} ${(cg/255).toFixed(3)} ${(cb/255).toFixed(3)} rg ${x.toFixed(2)} ${(pageH - y).toFixed(2)} Td (${esc(enc(text))}) Tj ET\n`;
+      };
+      const line = (x1, y1, x2, y2, w, cr, cg, cb) => {
+        s += `${w} w ${(cr/255).toFixed(3)} ${(cg/255).toFixed(3)} ${(cb/255).toFixed(3)} RG ${x1.toFixed(2)} ${(pageH - y1).toFixed(2)} m ${x2.toFixed(2)} ${(pageH - y2).toFixed(2)} l S\n`;
+      };
+      const rect = (x, y, w, h, cr, cg, cb) => {
+        s += `${(cr/255).toFixed(3)} ${(cg/255).toFixed(3)} ${(cb/255).toFixed(3)} rg ${x.toFixed(2)} ${(pageH - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f\n`;
+      };
+      const centerTxt = (text, y, size, bold, cr, cg, cb) => {
+        const w = measure(text, size, bold);
+        txt(text, (pageW - w) / 2, y, size, bold, cr, cg, cb);
+      };
+      const rightTxt = (text, rightX, y, size, bold, cr, cg, cb) => {
+        const w = measure(text, size, bold);
+        txt(text, rightX - w, y, size, bold, cr, cg, cb);
+      };
+
+      let y = 65;
+
+      // ── Header ──
+      centerTxt("Chiesa Evangelica di Levane", y, 20, true, 58, 58, 58);
+      y += 26;
+      centerTxt("Ripartizione Bolletta Gas", y, 12, false, 130, 130, 130);
+      y += 26;
+      centerTxt(r.periodo + " " + selYear, y, 16, true, 74, 111, 165);
+      y += 14;
+      line(mx, y, pageW - mx, y, 0.8, 74, 111, 165);
+      y += 28;
+
+      // ── Info line ──
+      let info = "";
+      if (r.dataLettura) info += "Data lettura: " + new Date(r.dataLettura).toLocaleDateString("it-IT");
+      if (r.numFattura) info += (info ? "    |    " : "") + "Fattura n. " + r.numFattura;
+      if (info) {
+        txt(info, mx + 4, y, 10, false, 140, 140, 140);
+        y += 28;
+      }
+
+      // ── Light table border ──
+      const tw = pageW - mx * 2;
+
+      const tableData = [
+        { label: "Consumo totale contatore", value: fmt(r.consumoTotale) + " " + settings.labels.unit, hl: false, big: false },
+        { label: "Consumo " + settings.labels.entityA, value: fmt(r.consumoA) + " " + settings.labels.unit, hl: false, big: false },
+        { label: "Consumo " + settings.labels.entityB, value: fmt(r.consumoB) + " " + settings.labels.unit, hl: true, big: false },
+        { label: "", value: "", hl: false, big: false, spacer: true },
+        { label: "Importo totale bolletta", value: fmtEur(r.importoTotale), hl: false, big: false },
+        { label: "Quota " + settings.labels.entityA, value: fmtEur(r.costoA), hl: false, big: false },
+        { label: "Quota " + settings.labels.entityB, value: fmtEur(r.costoB), hl: true, big: true },
+      ];
+
+      const rowH = 30;
+      const bigRowH = 38;
+      const pad = 14;
+
+      tableData.forEach((row) => {
+        if (row.spacer) { y += 12; return; }
+        const h = row.big ? bigRowH : rowH;
+        // Background
+        if (row.hl) {
+          rect(mx, y, tw, h, 228, 237, 247);
+        } else {
+          rect(mx, y, tw, h, 252, 252, 250);
+        }
+        // Text baseline centered in row
+        const textY = y + (h / 2) + (row.big ? 5 : 4);
+        const fontSize = row.big ? 14 : 11;
+        const valSize = row.big ? 18 : 11;
+        const lc = row.hl ? [56, 90, 138] : [70, 70, 70];
+        const vc = row.hl ? [56, 90, 138] : [50, 50, 50];
+        txt(row.label, mx + pad, textY, fontSize, row.hl, ...lc);
+        rightTxt(row.value, pageW - mx - pad, textY, valSize, row.big || row.hl, ...vc);
+        // Separator line (not for highlighted or big)
+        if (!row.hl && !row.big) {
+          line(mx + 6, y + h, pageW - mx - 6, y + h, 0.25, 215, 215, 215);
+        }
+        y += h;
+      });
+
+      // ── Footer ──
+      y += 45;
+      line(mx, y, pageW - mx, y, 0.4, 210, 210, 210);
+      y += 14;
+      txt("Documento generato dal Gestionale Chiesa Evangelica di Levane", mx, y, 8, false, 170, 170, 170);
+      y += 13;
+      txt(new Date().toLocaleDateString("it-IT"), mx, y, 8, false, 170, 170, 170);
+
+      // ── Build PDF binary ──
+      const stream = s;
+      const objs = [];
+      let objN = 0;
+      const addObj = (content) => { objN++; objs.push({ n: objN, content }); return objN; };
+
+      const catN = addObj("");
+      const pagesN = addObj("");
+      const f1N = addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+      const f2N = addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+      const streamBytes = new TextEncoder().encode(stream);
+      const streamN = addObj(`<< /Length ${streamBytes.length} >>\nstream\n${stream}endstream`);
+      const pageN = addObj(`<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Contents ${streamN} 0 R /Resources << /Font << /F1 ${f1N} 0 R /F2 ${f2N} 0 R >> >> >>`);
+      objs[1].content = `<< /Type /Pages /Kids [${pageN} 0 R] /Count 1 >>`;
+      objs[0].content = `<< /Type /Catalog /Pages ${pagesN} 0 R >>`;
+
+      let pdf = "%PDF-1.4\n";
+      const offsets = [];
+      objs.forEach(obj => {
+        offsets.push(pdf.length);
+        pdf += `${obj.n} 0 obj\n${obj.content}\nendobj\n`;
+      });
+      const xrefOff = pdf.length;
+      pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+      offsets.forEach(off => { pdf += String(off).padStart(10, "0") + " 00000 n \n"; });
+      pdf += `trailer\n<< /Size ${objs.length + 1} /Root ${catN} 0 R >>\nstartxref\n${xrefOff}\n%%EOF`;
+
+      const blob = new Blob([pdf], { type: "application/pdf" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `Report_Gas_${reportPeriod.replace(/[\s\/]/g, "_")}_${selYear}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 100);
+    } catch (e) {
+      console.error("Errore generazione PDF:", e);
+    }
+    setPdfLoading(false);
+  };
+
+  const th = { padding: "10px 10px", textAlign: "left", fontSize: 11, fontWeight: 700, color: P.textMuted, textTransform: "uppercase", letterSpacing: "0.3px", borderBottom: `2px solid ${P.border}`, whiteSpace: "nowrap" };
+  const td = { padding: "9px 10px", fontSize: 13, color: P.text, borderBottom: `1px solid ${P.border}` };
+  const tdn = { ...td, textAlign: "right", fontVariantNumeric: "tabular-nums" };
+
+  return (
+    <div>
+      {/* Tabs */}
+      <div style={{ display: "flex", gap: 6, marginBottom: 20, overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
+        {[["riepilogo", "Riepilogo"], ...(isAdmin ? [["input", "Gestione Dati"], ["dettaglio", "Dettaglio Completo"], ["settings", "Impostazioni"]] : [])].map(([k, l]) => (
+          <button key={k} onClick={() => setSubTab(k)} style={{ ...baseBtn, padding: mob ? "7px 12px" : "8px 16px", fontSize: mob ? 12 : 13, background: subTab === k ? P.primary : P.bg, color: subTab === k ? P.white : P.textMuted, borderRadius: 8, flexShrink: 0, whiteSpace: "nowrap" }}>{l}</button>
+        ))}
+      </div>
+
+      {/* Year selector - shown on riepilogo and dettaglio */}
+      {(subTab === "riepilogo" || subTab === "dettaglio") && (
+        <div style={{ display: "flex", gap: 6, marginBottom: 20, overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
+          {years.map(y => (
+            <button key={y} onClick={() => setSelYear(y)} style={{
+              ...baseBtn, padding: "7px 18px", fontSize: 14,
+              background: y === selYear ? P.primary : P.white,
+              color: y === selYear ? P.white : P.textMuted,
+              borderRadius: 10, border: `1.5px solid ${y === selYear ? P.primary : P.border}`,
+              fontWeight: y === selYear ? 700 : 500,
+            }}>{y}</button>
+          ))}
+        </div>
+      )}
+
+      {/* ═══ RIEPILOGO - Clean summary view ═══ */}
+      {subTab === "riepilogo" && (<>
+        {/* Summary cards */}
+        <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr" : "1fr 1fr 1fr", gap: mob ? 8 : 14, marginBottom: mob ? 16 : 24 }}>
+          <BalanceCard label="Totale Bollette" amount={totals.importoTotale} color={P.text} bg={P.white} />
+          <BalanceCard label={settings.labels.entityA} amount={totals.costoA} color={P.primaryDark} bg={P.primaryLight} />
+          <BalanceCard label={settings.labels.entityB} amount={totals.costoB} color={P.secondDark} bg={P.secondLight} />
+        </div>
+
+        {/* Clean period cards */}
+        <div style={{ display: "flex", flexDirection: "column", gap: mob ? 8 : 10 }}>
+          {rows.map(r => (
+            <div key={r.id} style={{
+              background: P.white, borderRadius: mob ? 12 : 14, border: `1px solid ${P.border}`,
+              padding: mob ? "14px 14px" : "18px 24px", display: "grid", gridTemplateColumns: mob ? "1fr 1fr" : "1.5fr 1fr 1fr 1fr", alignItems: "center", gap: mob ? 8 : 16,
+              transition: "box-shadow 0.2s",
+            }}
+              onMouseEnter={e => e.currentTarget.style.boxShadow = P.shadow}
+              onMouseLeave={e => e.currentTarget.style.boxShadow = "none"}>
+              <div>
+                <div style={{ fontSize: mob ? 14 : 16, fontWeight: 700, color: P.text }}>{r.periodo}</div>
+                <div style={{ fontSize: mob ? 11 : 12, color: P.textMuted, marginTop: 2 }}>
+                  {r.dataLettura ? new Date(r.dataLettura).toLocaleDateString("it-IT") : ""}
+                  {r.numFattura ? ` \u2022 Fatt. ${r.numFattura}` : ""}
+                </div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontSize: mob ? 10 : 11, fontWeight: 600, color: P.textMuted, textTransform: "uppercase", letterSpacing: "0.5px" }}>Importo Totale</div>
+                <div style={{ fontSize: mob ? 15 : 18, fontWeight: 700, color: P.text, marginTop: 2 }}>{fmtEur(r.importoTotale)}</div>
+              </div>
+              <div style={{ textAlign: mob ? "left" : "right" }}>
+                <div style={{ fontSize: mob ? 10 : 11, fontWeight: 600, color: P.primary, textTransform: "uppercase", letterSpacing: "0.5px" }}>{settings.labels.entityA}</div>
+                <div style={{ fontSize: mob ? 15 : 18, fontWeight: 700, color: P.primaryDark, marginTop: 2 }}>{fmtEur(r.costoA)}</div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontSize: mob ? 10 : 11, fontWeight: 600, color: P.second, textTransform: "uppercase", letterSpacing: "0.5px" }}>{settings.labels.entityB}</div>
+                <div style={{ fontSize: mob ? 15 : 18, fontWeight: 700, color: P.secondDark, marginTop: 2 }}>{fmtEur(r.costoB)}</div>
+              </div>
+            </div>
+          ))}
+
+          {/* Totals row */}
+          {rows.length > 0 && (
+            <div style={{
+              background: P.cardAlt, borderRadius: mob ? 12 : 14, border: `2px solid ${P.border}`,
+              padding: mob ? "14px 14px" : "18px 24px", display: "grid", gridTemplateColumns: mob ? "1fr 1fr" : "1.5fr 1fr 1fr 1fr", alignItems: "center", gap: mob ? 8 : 16,
+            }}>
+              <div style={{ fontSize: mob ? 13 : 16, fontWeight: 800, color: P.text }}>TOTALI {selYear}</div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontSize: mob ? 16 : 20, fontWeight: 800, color: P.text }}>{fmtEur(totals.importoTotale)}</div>
+              </div>
+              <div style={{ textAlign: mob ? "left" : "right" }}>
+                <div style={{ fontSize: mob ? 16 : 20, fontWeight: 800, color: P.primaryDark }}>{fmtEur(totals.costoA)}</div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontSize: mob ? 16 : 20, fontWeight: 800, color: P.secondDark }}>{fmtEur(totals.costoB)}</div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* CHART */}
+        {rows.length > 0 && (
+          <div style={{ background: P.white, borderRadius: 16, border: `1px solid ${P.border}`, padding: "24px 20px 16px", marginTop: 24 }}>
+            <h3 style={{ margin: "0 0 16px 8px", fontSize: 15, fontWeight: 700, color: P.text }}>Ripartizione per Periodo</h3>
+            <ResponsiveContainer width="100%" height={320}>
+              <ComposedChart data={chartDataWithAvg} margin={{ top: 5, right: 20, left: 10, bottom: 40 }}>
+                <XAxis dataKey="name" tick={{ fontSize: 12, fill: P.textMuted }} angle={-45} textAnchor="end" height={60} />
+                <YAxis tick={{ fontSize: 11, fill: P.textMuted }} tickFormatter={v => v + "\u20AC"} />
+                <Tooltip
+                  formatter={(value, name) => [fmtEur(value), name]}
+                  contentStyle={{ borderRadius: 10, border: `1px solid ${P.border}`, fontSize: 13 }}
+                />
+                <Legend wrapperStyle={{ fontSize: 12, paddingTop: 8 }} />
+                <Bar dataKey={settings.labels.entityA} stackId="a" fill={P.primary} radius={[0, 0, 0, 0]} />
+                <Bar dataKey={settings.labels.entityB} stackId="a" fill={P.second} radius={[4, 4, 0, 0]} />
+                <Line type="monotone" dataKey="media" name="Media storica" stroke={P.purple} strokeWidth={2.5} strokeDasharray="6 3" dot={{ r: 4, fill: P.purple }} />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+
+        {/* Report section */}
+        <div style={{ marginTop: 20, display: "flex", gap: mob ? 8 : 12, alignItems: mob ? "stretch" : "center", justifyContent: mob ? "stretch" : "flex-end", flexWrap: "wrap", flexDirection: mob ? "column" : "row" }}>
+          {!mob && <Label>Periodo report:</Label>}
+          <select value={reportPeriod} onChange={e => setReportPeriod(e.target.value)} style={{ padding: "8px 12px", border: `1.5px solid ${P.border}`, borderRadius: 8, fontSize: 14, fontFamily: "inherit", minWidth: mob ? 0 : 200, flex: mob ? 1 : "none" }}>
+            {rows.map(r => <option key={r.id} value={r.periodo}>{r.periodo}</option>)}
+          </select>
+          <button onClick={() => setShowReport(true)} style={{ ...baseBtn, background: P.second, color: P.white, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 8, padding: mob ? "12px 16px" : "12px 24px" }}>
+            <Ic d="M6 2h9l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M13 2v6h6 M9 15h6 M9 11h6" size={18} color={P.white} />
+            Genera Report
+          </button>
+        </div>
+
+        {/* Report Modal */}
+        <Modal open={showReport} onClose={() => setShowReport(false)} title={"Report " + reportPeriod + " " + selYear}>
+          {(() => { const r = rows.find(x => x.periodo === reportPeriod); if (!r) return <p>Seleziona un periodo valido</p>; return (
+          <div style={{ maxHeight: "60vh", overflowY: "auto" }}>
+            <div id="report-content" style={{ fontFamily: "Arial, sans-serif", fontSize: 13, color: "#333" }}>
+              <div style={{ textAlign: "center", marginBottom: 20, borderBottom: "2px solid #333", paddingBottom: 12 }}>
+                <h2 style={{ margin: "0 0 4px", fontSize: 18 }}>Chiesa Evangelica di Levane</h2>
+                <h3 style={{ margin: "0 0 2px", fontSize: 14, fontWeight: 400, color: "#666" }}>Ripartizione Bolletta Gas</h3>
+                <p style={{ margin: "4px 0 0", fontSize: 15, fontWeight: 700 }}>{r.periodo} {selYear}</p>
+              </div>
+              <div style={{ border: "1px solid #ddd", borderRadius: 6, overflow: "hidden", marginBottom: 16 }}>
+                <div style={{ background: "#f0f0f0", padding: "10px 14px", fontWeight: 700, fontSize: 14, borderBottom: "1px solid #ddd" }}>
+                  {r.periodo}
+                  <span style={{ fontWeight: 400, fontSize: 12, color: "#888", marginLeft: 8 }}>
+                    {r.dataLettura ? new Date(r.dataLettura).toLocaleDateString("it-IT") : ""}
+                    {r.numFattura ? ` \u2014 Fattura n. ${r.numFattura}` : ""}
+                  </span>
+                </div>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <tbody>
+                    <tr><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", color: "#666" }}>Consumo totale contatore</td><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", textAlign: "right", fontWeight: 600 }}>{fmt(r.consumoTotale)} {settings.labels.unit}</td></tr>
+                    <tr><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", color: "#666" }}>Consumo {settings.labels.entityA}</td><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", textAlign: "right" }}>{fmt(r.consumoA)} {settings.labels.unit}</td></tr>
+                    <tr style={{ background: "#f8f9ff" }}><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", color: "#385A8A", fontWeight: 600 }}>Consumo {settings.labels.entityB}</td><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", textAlign: "right", fontWeight: 700, color: "#385A8A" }}>{fmt(r.consumoB)} {settings.labels.unit}</td></tr>
+                    <tr><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", color: "#666" }}>Importo totale bolletta</td><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", textAlign: "right", fontWeight: 600 }}>{fmtEur(r.importoTotale)}</td></tr>
+                    <tr><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", color: "#666" }}>Quota {settings.labels.entityA}</td><td style={{ padding: "8px 14px", borderBottom: "1px solid #eee", textAlign: "right" }}>{fmtEur(r.costoA)}</td></tr>
+                    <tr style={{ background: "#e8eef6" }}><td style={{ padding: "12px 14px", color: "#385A8A", fontWeight: 700, fontSize: 15 }}>Quota {settings.labels.entityB}</td><td style={{ padding: "12px 14px", textAlign: "right", fontWeight: 700, fontSize: 18, color: "#385A8A" }}>{fmtEur(r.costoB)}</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ fontSize: 11, color: "#999", marginTop: 16, borderTop: "1px solid #ddd", paddingTop: 8 }}>
+                {"Documento generato dal Gestionale Chiesa Evangelica di Levane \u2014 " + new Date().toLocaleDateString("it-IT")}
+              </div>
+            </div>
+          </div>
+          ); })()}
+          <div style={{ display: "flex", gap: 10, marginTop: 16, justifyContent: "flex-end" }}>
+            <button onClick={() => setShowReport(false)} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Chiudi</button>
+            <button onClick={generatePDF} disabled={pdfLoading} style={{ ...baseBtn, background: P.second, color: P.white, display: "flex", alignItems: "center", gap: 6, opacity: pdfLoading ? 0.6 : 1 }}>
+              <Ic d="M6 2h9l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M13 2v6h6" size={16} color={P.white} />
+              {pdfLoading ? "Generazione..." : "Scarica PDF"}
+            </button>
+          </div>
+        </Modal>
+      </>)}
+
+      {/* ═══ GESTIONE DATI ═══ */}
+      {subTab === "input" && isAdmin && (<>
+        <button onClick={openNew} style={{ ...baseBtn, background: P.primary, color: P.white, marginBottom: 16, display: "flex", alignItems: "center", gap: 6 }}>
+          <Ic d={ICONS.plus} size={16} color={P.white} /> Nuova Lettura
+        </button>
+        {data.map((row, i) => {
+          const showYear = i === 0 || row.anno !== data[i - 1].anno;
+          return (
+            <div key={row.id}>
+              {showYear && <div style={{ padding: "10px 0 4px", fontSize: 13, fontWeight: 700, color: P.accent, borderBottom: `2px solid ${P.accent}`, marginBottom: 8, marginTop: i > 0 ? 12 : 0, textTransform: "uppercase", letterSpacing: 1 }}>{row.anno}</div>}
+              <div style={{ display: "flex", flexDirection: mob ? "column" : "row", justifyContent: "space-between", alignItems: mob ? "stretch" : "center", background: P.white, border: `1px solid ${P.border}`, borderRadius: 10, padding: mob ? "10px 12px" : "10px 16px", marginBottom: 6, gap: mob ? 8 : 0 }}>
+                <div>
+                  <div style={{ fontSize: mob ? 13 : 14, fontWeight: 600 }}>{row.periodo}</div>
+                  <div style={{ fontSize: mob ? 11 : 12, color: P.textMuted }}>Lett: {fmt(row.letturaA)} - Tot: {fmtEur(row.importoTotale)}{row.numFattura ? ` - Fatt. ${row.numFattura}` : ""}</div>
+                </div>
+                <div style={{ display: "flex", gap: 6, justifyContent: mob ? "flex-end" : "center" }}>
+                  <button onClick={() => openEdit(row)} style={{ ...baseBtn, background: P.primaryLight, color: P.primary, padding: "5px 12px", fontSize: 12 }}>Modifica</button>
+                  <button onClick={() => setDeleteConfirmId(row.id)} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "5px 12px", fontSize: 12 }}>Elimina</button>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+        {/* Delete confirmation modal */}
+        <Modal open={deleteConfirmId !== null} onClose={() => setDeleteConfirmId(null)} title="Conferma eliminazione">
+          <p style={{ fontSize: 14, color: P.text, margin: "0 0 20px" }}>Sei sicuro di voler eliminare questa lettura? Tutti i calcoli verranno aggiornati.</p>
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <button onClick={() => setDeleteConfirmId(null)} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+            <button onClick={() => doDelete(deleteConfirmId)} style={{ ...baseBtn, background: P.danger, color: P.white }}>Elimina</button>
+          </div>
+        </Modal>
+        <Modal open={showForm} onClose={() => { setShowForm(false); setEditId(null); }} title={editId ? "Modifica Lettura" : "Nuova Lettura"}>
+          <div style={{ display: "grid", gridTemplateColumns: window.innerWidth < 768 ? "1fr" : "1fr 1fr", gap: 12 }}>
+            <div><Label>Anno</Label><Input type="number" value={form.anno} onChange={e => setForm({ ...form, anno: e.target.value })} /></div>
+            <div><Label>Periodo</Label><Select value={form.periodo} onChange={e => setForm({ ...form, periodo: e.target.value })} options={settings.periods} /></div>
+            <div><Label>Data Lettura</Label><Input type="date" value={form.dataLettura} onChange={e => setForm({ ...form, dataLettura: e.target.value })} /></div>
+            <div><Label>{"Lettura " + settings.labels.entityA + " [" + settings.labels.unit + "]"}</Label><Input type="number" step="0.01" value={form.letturaA} onChange={e => setForm({ ...form, letturaA: e.target.value })} /></div>
+            <div><Label>{"Consumo Totale [" + settings.labels.unit + "]"}</Label><Input type="number" step="0.01" value={form.consumoTotale} onChange={e => setForm({ ...form, consumoTotale: e.target.value })} /></div>
+            <div><Label>{"Importo Totale [\u20AC]"}</Label><Input type="number" step="0.01" value={form.importoTotale} onChange={e => setForm({ ...form, importoTotale: e.target.value })} /></div>
+            <div><Label>N. Fattura</Label><Input value={form.numFattura} onChange={e => setForm({ ...form, numFattura: e.target.value })} /></div>
+          </div>
+          <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+            <button onClick={() => { setShowForm(false); setEditId(null); }} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+            <button onClick={handleSave} style={{ ...baseBtn, background: P.primary, color: P.white }}>Salva</button>
+          </div>
+        </Modal>
+      </>)}
+
+      {/* ═══ DETTAGLIO COMPLETO - Full table ═══ */}
+      {subTab === "dettaglio" && isAdmin && (<>
+        <div style={{ overflowX: "auto", borderRadius: 14, border: `1px solid ${P.border}`, background: P.white }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 850 }}>
+            <thead><tr style={{ background: P.cardAlt }}>
+              {["Periodo", "Data", "Lettura", `Cons. ${settings.labels.entityA}`, "Cons. Tot.", `Cons. ${settings.labels.entityB}`, "Importo Tot.", `\u20AC/${settings.labels.unit}`, settings.labels.entityA, settings.labels.entityB, "Fattura"].map((h, i) => (
+                <th key={i} style={{ ...th, textAlign: i >= 3 ? "right" : "left", color: i === 8 ? P.primary : i === 9 ? P.second : P.textMuted }}>{h}</th>
+              ))}
+            </tr></thead>
+            <tbody>{rows.map(r => (
+              <tr key={r.id}>
+                <td style={{ ...td, fontWeight: 600 }}>{r.periodo}</td>
+                <td style={td}>{r.dataLettura ? new Date(r.dataLettura).toLocaleDateString("it-IT") : "\u2014"}</td>
+                <td style={tdn}>{fmt(r.letturaA)}</td><td style={tdn}>{fmt(r.consumoA)}</td>
+                <td style={tdn}>{fmt(r.consumoTotale)}</td><td style={tdn}>{fmt(r.consumoB)}</td>
+                <td style={tdn}>{fmtEur(r.importoTotale)}</td><td style={tdn}>{fmt(r.prezzoUnit, 4)}</td>
+                <td style={{ ...tdn, color: P.primary, fontWeight: 700 }}>{fmtEur(r.costoA)}</td>
+                <td style={{ ...tdn, color: P.second, fontWeight: 700 }}>{fmtEur(r.costoB)}</td>
+                <td style={{ ...td, fontSize: 12, color: P.textMuted }}>{r.numFattura || "\u2014"}</td>
+              </tr>
+            ))}</tbody>
+            <tfoot><tr style={{ background: P.cardAlt }}>
+              <td style={{ ...td, fontWeight: 800, borderBottom: "none" }} colSpan={3}>TOTALI {selYear}</td>
+              <td style={{ ...tdn, fontWeight: 800, borderBottom: "none" }}>{fmt(totals.consumoA)}</td>
+              <td style={{ ...tdn, fontWeight: 800, borderBottom: "none" }}>{fmt(totals.consumoTotale)}</td>
+              <td style={{ ...tdn, fontWeight: 800, borderBottom: "none" }}>{fmt(totals.consumoB)}</td>
+              <td style={{ ...tdn, fontWeight: 800, borderBottom: "none" }}>{fmtEur(totals.importoTotale)}</td>
+              <td style={{ ...tdn, borderBottom: "none" }}>{"\u2014"}</td>
+              <td style={{ ...tdn, fontWeight: 800, borderBottom: "none", color: P.primary }}>{fmtEur(totals.costoA)}</td>
+              <td style={{ ...tdn, fontWeight: 800, borderBottom: "none", color: P.second }}>{fmtEur(totals.costoB)}</td>
+              <td style={{ ...td, borderBottom: "none" }}></td>
+            </tr></tfoot>
+          </table>
+        </div>
+      </>)}
+
+      {/* ═══ IMPOSTAZIONI ═══ */}
+      {subTab === "settings" && isAdmin && (<>
+        <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr" : "1fr 1fr", gap: mob ? 16 : 24 }}>
+          <div>
+            <h4 style={{ fontSize: 14, color: P.primary, fontWeight: 700, textTransform: "uppercase", marginBottom: 12 }}>Etichette</h4>
+            {[["Titolo", "pageTitle"], ["Entità A", "entityA"], ["Entità B", "entityB"], ["Unità", "unit"], ["Valuta", "currency"]].map(([l, k]) => (
+              <div key={k} style={{ marginBottom: 10 }}><Label>{l}</Label><Input value={localSettings.labels[k]} onChange={e => setLocalSettings({ ...localSettings, labels: { ...localSettings.labels, [k]: e.target.value } })} /></div>
+            ))}
+            <h4 style={{ fontSize: 14, color: P.primary, fontWeight: 700, textTransform: "uppercase", marginTop: 20, marginBottom: 12 }}>Dati Iniziali</h4>
+            <div style={{ background: P.secondLight, borderRadius: 10, padding: 14, marginBottom: 10, fontSize: 13, color: P.secondDark }}>
+              Il consumo iniziale serve per il primo periodo inserito, quando non esiste una lettura precedente da cui calcolare la differenza. Inserisci il consumo {localSettings.labels.entityA} del primo periodo.
+            </div>
+            <div style={{ marginBottom: 10 }}>
+              <Label>{"Consumo Iniziale " + localSettings.labels.entityA + " [" + localSettings.labels.unit + "]"}</Label>
+              <Input type="number" step="0.01" value={localSettings.consumoInizialeA} onChange={e => setLocalSettings({ ...localSettings, consumoInizialeA: parseFloat(e.target.value) || 0 })} />
+            </div>
+          </div>
+          <div>
+            <h4 style={{ fontSize: 14, color: P.primary, fontWeight: 700, textTransform: "uppercase", marginBottom: 12 }}>Formule</h4>
+            {Object.entries(localSettings.formulas).map(([k, v]) => (
+              <div key={k} style={{ marginBottom: 10 }}><Label>{k}</Label><Input value={v} onChange={e => setLocalSettings({ ...localSettings, formulas: { ...localSettings.formulas, [k]: e.target.value } })} style={{ fontFamily: "'Source Code Pro', monospace", fontSize: 13 }} /></div>
+            ))}
+            <h4 style={{ fontSize: 14, color: P.primary, fontWeight: 700, textTransform: "uppercase", marginTop: 20, marginBottom: 12 }}>Periodi</h4>
+            {localSettings.periods.map((p, i) => (
+              <div key={i} style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+                <Input value={p} onChange={e => { const np = [...localSettings.periods]; np[i] = e.target.value; setLocalSettings({ ...localSettings, periods: np }); }} />
+                <button onClick={() => setLocalSettings({ ...localSettings, periods: localSettings.periods.filter((_, j) => j !== i) })} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "5px 10px", fontSize: 12, flexShrink: 0 }}>X</button>
+              </div>
+            ))}
+            <button onClick={() => setLocalSettings({ ...localSettings, periods: [...localSettings.periods, "Nuovo"] })} style={{ ...baseBtn, background: P.primaryLight, color: P.primary, padding: "6px 14px", fontSize: 12, marginTop: 4 }}>+ Periodo</button>
+          </div>
+        </div>
+        <div style={{ marginTop: 20, textAlign: "right" }}>
+          <button onClick={saveSettings} style={{ ...baseBtn, background: saved ? P.success : P.accent, color: P.white }}>{saved ? "\u2713 Salvato!" : "Salva Impostazioni"}</button>
+        </div>
+      </>)}
+    </div>
+  );
+}
+
+// FONDOCASSA PAGE
+function FondocassaPage({ data, setData, title, color, colorLight, otherName, onTransfer, isAnnalisa, voceOptions, setVoceOptions, isAdmin }) {
+  const mob = useIsMobile();
+  const [showForm, setShowForm] = useState(false);
+  const [editId, setEditId] = useState(null);
+  const [showTransfer, setShowTransfer] = useState(false);
+  const [deleteConfirmId, setDeleteConfirmId] = useState(null);
+  const [newVoce, setNewVoce] = useState("");
+  const [showNewVoce, setShowNewVoce] = useState(false);
+  const [filterYear, setFilterYear] = useState("all");
+  const [filterMonth, setFilterMonth] = useState("all");
+  const emptyRow = { data: new Date().toISOString().slice(0, 10), descrizione: "", voce: voceOptions[0], importo: "", tipo: "uscita" };
+  const [form, setForm] = useState(emptyRow);
+  const [transferAmt, setTransferAmt] = useState("");
+  const [transferDesc, setTransferDesc] = useState("Trasferimento fondocassa");
+  const [transferDate, setTransferDate] = useState(new Date().toISOString().slice(0, 10));
+
+  const openEdit = (row) => { setForm({ ...row, importo: String(row.importo) }); setEditId(row.id); setShowForm(true); };
+  const openNew = () => { setForm(emptyRow); setEditId(null); setShowForm(true); };
+
+  const handleSave = () => {
+    const nr = { ...form, importo: Math.abs(parseFloat(form.importo) || 0) };
+    let nd;
+    if (editId) { nd = data.map(r => r.id === editId ? { ...nr, id: editId } : r); }
+    else { nr.id = Date.now(); nd = [...data, nr]; }
+    nd.sort((a, b) => new Date(a.data) - new Date(b.data));
+    setData(nd); setShowForm(false); setEditId(null); setForm(emptyRow);
+  };
+  const handleDelete = (id) => { setData(data.filter(r => r.id !== id)); setDeleteConfirmId(null); };
+  const handleTransfer = () => {
+    const amt = Math.abs(parseFloat(transferAmt) || 0);
+    if (amt <= 0) return;
+    onTransfer(amt, transferDesc, transferDate);
+    setShowTransfer(false); setTransferAmt(""); setTransferDesc("Trasferimento fondocassa");
+  };
+
+  const sorted = [...data].sort((a, b) => new Date(a.data) - new Date(b.data));
+  let running = 0;
+  const withBalance = sorted.map(r => { running += (r.tipo === "entrata" ? 1 : -1) * r.importo; return { ...r, saldo: running }; });
+  const years = [...new Set(sorted.map(r => new Date(r.data).getFullYear()))].sort();
+  const monthNames = ["Gen", "Feb", "Mar", "Apr", "Mag", "Giu", "Lug", "Ago", "Set", "Ott", "Nov", "Dic"];
+  const filtered = withBalance.filter(r => {
+    const d = new Date(r.data);
+    if (filterYear !== "all" && d.getFullYear() !== parseInt(filterYear)) return false;
+    if (filterMonth !== "all" && String(d.getMonth() + 1).padStart(2, "0") !== filterMonth) return false;
+    return true;
+  });
+  const totalEntrate = filtered.filter(r => r.tipo === "entrata").reduce((s, r) => s + r.importo, 0);
+  const totalUscite = filtered.filter(r => r.tipo === "uscita").reduce((s, r) => s + r.importo, 0);
+
+  const th = { padding: "10px 12px", textAlign: "left", fontSize: 11, fontWeight: 700, color: P.textMuted, textTransform: "uppercase", letterSpacing: "0.3px", borderBottom: `2px solid ${P.border}`, whiteSpace: "nowrap" };
+  const td = { padding: "9px 12px", fontSize: 13, color: P.text, borderBottom: `1px solid ${P.border}` };
+
+  return (
+    <div>
+      <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr 1fr" : (isAdmin ? "1fr 1fr 1fr auto" : "1fr 1fr 1fr"), gap: mob ? 8 : 14, marginBottom: mob ? 14 : 20, alignItems: "start" }}>
+        <BalanceCard label="Saldo Attuale" amount={running} color={running >= 0 ? P.primaryDark : P.danger} bg={running >= 0 ? P.primaryLight : P.dangerLight} />
+        <BalanceCard label="Tot. Entrate" amount={totalEntrate} color={P.success} bg={P.successLight} />
+        <BalanceCard label="Tot. Uscite" amount={totalUscite} color={P.danger} bg={P.dangerLight} />
+        {isAdmin && <div style={{ display: "flex", flexDirection: mob ? "row" : "column", gap: 8, gridColumn: mob ? "1 / -1" : "auto" }}>
+          <button onClick={openNew} style={{ ...baseBtn, background: color, color: P.white, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, whiteSpace: "nowrap", flex: mob ? 1 : "none", fontSize: mob ? 13 : 14 }}>
+            <Ic d={ICONS.plus} size={16} color={P.white} /> Nuovo Movimento
+          </button>
+          {isAnnalisa && (
+            <button onClick={() => setShowTransfer(true)} style={{ ...baseBtn, background: P.blue, color: P.white, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, whiteSpace: "nowrap", flex: mob ? 1 : "none", fontSize: mob ? 13 : 14 }}>
+              <Ic d={ICONS.transfer} size={16} color={P.white} /> Trasferisci
+            </button>
+          )}
+        </div>}
+      </div>
+      <div style={{ display: "flex", gap: mob ? 6 : 10, marginBottom: mob ? 10 : 16, alignItems: "center", flexWrap: "wrap" }}>
+        <span style={{ fontSize: 12, fontWeight: 700, color: P.textMuted, textTransform: "uppercase" }}>Filtra:</span>
+        <select value={filterYear} onChange={e => setFilterYear(e.target.value)} style={{ padding: "6px 10px", border: `1px solid ${P.border}`, borderRadius: 6, fontSize: 13, fontFamily: "inherit", flex: mob ? 1 : "none" }}>
+          <option value="all">Tutti gli anni</option>
+          {years.map(y => <option key={y} value={y}>{y}</option>)}
+        </select>
+        <select value={filterMonth} onChange={e => setFilterMonth(e.target.value)} style={{ padding: "6px 10px", border: `1px solid ${P.border}`, borderRadius: 6, fontSize: 13, fontFamily: "inherit", flex: mob ? 1 : "none" }}>
+          <option value="all">Tutti i mesi</option>
+          {["01","02","03","04","05","06","07","08","09","10","11","12"].map((m, i) => <option key={m} value={m}>{monthNames[i]}</option>)}
+        </select>
+      </div>
+
+      {/* ═══ MOBILE: Card layout ═══ */}
+      {mob ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {filtered.length === 0 && <div style={{ textAlign: "center", color: P.textMuted, padding: 30, background: P.white, borderRadius: 12, border: `1px solid ${P.border}` }}>Nessun movimento</div>}
+          {filtered.map(r => (
+            <div key={r.id} style={{ background: P.white, borderRadius: 12, border: `1px solid ${P.border}`, padding: "12px 14px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 6 }}>
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: P.text }}>{r.descrizione || "—"}{r.linkedTransfer ? " \uD83D\uDD17" : ""}</div>
+                  <div style={{ fontSize: 11, color: P.textMuted, marginTop: 2 }}>{new Date(r.data).toLocaleDateString("it-IT")} · <span style={{ background: colorLight, color, padding: "1px 6px", borderRadius: 4, fontSize: 10, fontWeight: 600 }}>{r.voce || "—"}</span></div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 16, fontWeight: 700, color: r.tipo === "entrata" ? P.success : P.danger }}>
+                    {r.tipo === "entrata" ? "+" : "−"}{fmtEur(r.importo)}
+                  </div>
+                  <div style={{ fontSize: 11, color: r.saldo >= 0 ? P.primaryDark : P.danger, fontWeight: 600 }}>Saldo: {fmtEur(r.saldo)}</div>
+                </div>
+              </div>
+              {isAdmin && (
+                <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", marginTop: 6, borderTop: `1px solid ${P.border}`, paddingTop: 6 }}>
+                  <button onClick={() => openEdit(r)} style={{ ...baseBtn, background: P.primaryLight, color: P.primary, padding: "4px 12px", fontSize: 11 }}>Modifica</button>
+                  <button onClick={() => setDeleteConfirmId(r.id)} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "4px 12px", fontSize: 11 }}>Elimina</button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+      /* ═══ DESKTOP: Table layout ═══ */
+      <div style={{ borderRadius: 14, border: `1px solid ${P.border}`, background: P.white, overflowX: "auto" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <thead><tr style={{ background: P.cardAlt }}>
+            <th style={th}>Data</th><th style={th}>Voce</th><th style={th}>Descrizione</th>
+            <th style={{ ...th, textAlign: "right" }}>Entrata</th><th style={{ ...th, textAlign: "right" }}>Uscita</th>
+            <th style={{ ...th, textAlign: "right" }}>Saldo</th>{isAdmin && <th style={{ ...th, textAlign: "center" }}>Azioni</th>}
+          </tr></thead>
+          <tbody>
+            {filtered.length === 0 && <tr><td colSpan={isAdmin ? 7 : 6} style={{ ...td, textAlign: "center", color: P.textMuted, padding: 30 }}>Nessun movimento</td></tr>}
+            {filtered.map(r => (
+              <tr key={r.id}>
+                <td style={td}>{new Date(r.data).toLocaleDateString("it-IT")}</td>
+                <td style={td}><span style={{ background: colorLight, color, padding: "2px 8px", borderRadius: 4, fontSize: 11, fontWeight: 600 }}>{r.voce || "—"}</span></td>
+                <td style={td}>{r.descrizione}{r.linkedTransfer ? " \uD83D\uDD17" : ""}</td>
+                <td style={{ ...td, textAlign: "right", color: P.success, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{r.tipo === "entrata" ? fmtEur(r.importo) : ""}</td>
+                <td style={{ ...td, textAlign: "right", color: P.danger, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{r.tipo === "uscita" ? fmtEur(r.importo) : ""}</td>
+                <td style={{ ...td, textAlign: "right", fontWeight: 700, color: r.saldo >= 0 ? P.primaryDark : P.danger, fontVariantNumeric: "tabular-nums" }}>{fmtEur(r.saldo)}</td>
+                {isAdmin && <td style={{ ...td, textAlign: "center" }}>
+                  <div style={{ display: "flex", gap: 4, justifyContent: "center" }}>
+                    <button onClick={() => openEdit(r)} style={{ ...baseBtn, background: P.primaryLight, color: P.primary, padding: "4px 10px", fontSize: 11 }}>Mod</button>
+                    <button onClick={() => setDeleteConfirmId(r.id)} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "4px 10px", fontSize: 11 }}>Elim</button>
+                  </div>
+                </td>}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      )}
+      <Modal open={deleteConfirmId !== null} onClose={() => setDeleteConfirmId(null)} title="Conferma eliminazione">
+        <p style={{ fontSize: 14, color: P.text, margin: "0 0 20px" }}>Sei sicuro di voler eliminare questo movimento? Il saldo verrà ricalcolato.</p>
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+          <button onClick={() => setDeleteConfirmId(null)} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={() => handleDelete(deleteConfirmId)} style={{ ...baseBtn, background: P.danger, color: P.white }}>Elimina</button>
+        </div>
+      </Modal>
+      <Modal open={showForm} onClose={() => { setShowForm(false); setEditId(null); }} title={editId ? "Modifica Movimento" : "Nuovo Movimento"}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ display: "grid", gridTemplateColumns: window.innerWidth < 768 ? "1fr" : "1fr 1fr", gap: 12 }}>
+            <div><Label>Data</Label><Input type="date" value={form.data} onChange={e => setForm({ ...form, data: e.target.value })} /></div>
+            <div>
+              <Label>Tipo</Label>
+              <div style={{ display: "flex", gap: 8 }}>
+                {["entrata", "uscita"].map(t => (
+                  <button key={t} onClick={() => setForm({ ...form, tipo: t })}
+                    style={{ ...baseBtn, flex: 1, padding: "10px 0", fontSize: 14, borderRadius: 8, border: `2px solid ${form.tipo === t ? (t === "entrata" ? P.success : P.danger) : P.border}`, background: form.tipo === t ? (t === "entrata" ? P.successLight : P.dangerLight) : P.white, color: form.tipo === t ? (t === "entrata" ? P.success : P.danger) : P.textMuted }}>
+                    {t === "entrata" ? "\u2191 Entrata" : "\u2193 Uscita"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div><Label>Macrofamiglia</Label>
+            {!showNewVoce ? (
+              <select value={form.voce} onChange={e => {
+                if (e.target.value === "__new__") { setShowNewVoce(true); setNewVoce(""); }
+                else setForm({ ...form, voce: e.target.value });
+              }} style={{ width: "100%", padding: "10px 12px", border: `1.5px solid ${P.border}`, borderRadius: 8, fontSize: 14, fontFamily: "'Source Sans 3',sans-serif", outline: "none", boxSizing: "border-box", background: P.white }}>
+                {voceOptions.map(o => <option key={o} value={o}>{o}</option>)}
+                <option value="__new__">+ Nuova macrofamiglia...</option>
+              </select>
+            ) : (
+              <div style={{ display: "flex", gap: 6 }}>
+                <Input value={newVoce} onChange={e => setNewVoce(e.target.value)} placeholder="Nome nuova macrofamiglia" style={{ flex: 1 }} />
+                <button onClick={() => {
+                  if (newVoce.trim() && !voceOptions.includes(newVoce.trim())) {
+                    const nv = [...voceOptions.filter(v => v !== "Altro"), newVoce.trim(), "Altro"];
+                    setVoceOptions(nv);
+                    setForm({ ...form, voce: newVoce.trim() });
+                  }
+                  setShowNewVoce(false); setNewVoce("");
+                }} style={{ ...baseBtn, background: P.primary, color: P.white, padding: "8px 14px", fontSize: 13 }}>Aggiungi</button>
+                <button onClick={() => { setShowNewVoce(false); setNewVoce(""); }} style={{ ...baseBtn, background: P.bg, color: P.textMuted, padding: "8px 12px", fontSize: 13 }}>Annulla</button>
+              </div>
+            )}
+          </div>
+          <div><Label>Descrizione</Label><Input value={form.descrizione} onChange={e => setForm({ ...form, descrizione: e.target.value })} placeholder="Descrizione del movimento..." /></div>
+          <div><Label>{"Importo (\u20AC)"}</Label><Input type="number" step="0.01" value={form.importo} onChange={e => setForm({ ...form, importo: e.target.value })} /></div>
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+          <button onClick={() => { setShowForm(false); setEditId(null); }} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={handleSave} style={{ ...baseBtn, background: color, color: P.white }}>Salva</button>
+        </div>
+      </Modal>
+      <Modal open={showTransfer} onClose={() => setShowTransfer(false)} title={"Trasferisci a " + otherName}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ background: P.blueLight, borderRadius: 10, padding: 14, fontSize: 13, color: P.blue }}>
+            {"Questo crea un'uscita da Donazioni (Annalisa) e un'entrata in Spese Correnti (Franco). I movimenti saranno collegati."}
+          </div>
+          <div><Label>Data</Label><Input type="date" value={transferDate} onChange={e => setTransferDate(e.target.value)} /></div>
+          <div><Label>{"Importo (\u20AC)"}</Label><Input type="number" step="0.01" value={transferAmt} onChange={e => setTransferAmt(e.target.value)} placeholder="Importo da trasferire" /></div>
+          <div><Label>Descrizione</Label><Input value={transferDesc} onChange={e => setTransferDesc(e.target.value)} /></div>
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+          <button onClick={() => setShowTransfer(false)} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={handleTransfer} style={{ ...baseBtn, background: P.blue, color: P.white }}>Trasferisci</button>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+// STATISTICHE PAGE
+function StatistichePage({ francoData, annalisaData, cultoSettings, setCultoSettings, voceOptions }) {
+  const mob = useIsMobile();
+  const [subTab, setSubTab] = useState("voci");
+  const [filterYear, setFilterYear] = useState("all");
+  const [selectedVoce, setSelectedVoce] = useState("all");
+  const [localCulto, setLocalCulto] = useState(JSON.parse(JSON.stringify(cultoSettings)));
+  const [saved, setSaved] = useState(false);
+  useEffect(() => { setLocalCulto(JSON.parse(JSON.stringify(cultoSettings))); }, [cultoSettings]);
+
+  const allData = [...francoData.map(r => ({ ...r, source: "Franco" })), ...annalisaData.map(r => ({ ...r, source: "Annalisa" }))].sort((a, b) => new Date(a.data) - new Date(b.data));
+  const allYears = [...new Set(allData.map(r => new Date(r.data).getFullYear()))].sort();
+  const filtered = filterYear === "all" ? allData : allData.filter(r => new Date(r.data).getFullYear() === parseInt(filterYear));
+  const uscite = filtered.filter(r => r.tipo === "uscita");
+  const entrate = filtered.filter(r => r.tipo === "entrata");
+  const voci = [...new Set(allData.map(r => r.voce).filter(Boolean))].sort();
+
+  const byVoce = {};
+  uscite.forEach(r => { if (!byVoce[r.voce]) byVoce[r.voce] = { totale: 0, count: 0 }; byVoce[r.voce].totale += r.importo; byVoce[r.voce].count++; });
+  const voceArr = Object.entries(byVoce).sort((a, b) => b[1].totale - a[1].totale);
+  const totUscite = uscite.reduce((s, r) => s + r.importo, 0);
+  const totEntrate = entrate.reduce((s, r) => s + r.importo, 0);
+
+  const monthNames = ["Gen", "Feb", "Mar", "Apr", "Mag", "Giu", "Lug", "Ago", "Set", "Ott", "Nov", "Dic"];
+  const monthlyData = {};
+  const voceFilt = selectedVoce === "all" ? uscite : uscite.filter(r => r.voce === selectedVoce);
+  voceFilt.forEach(r => { const d = new Date(r.data); const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0"); if (!monthlyData[key]) monthlyData[key] = 0; monthlyData[key] += r.importo; });
+  const monthlyArr = Object.entries(monthlyData).sort();
+  const maxMonthly = Math.max(...Object.values(monthlyData), 1);
+
+  const cultoExpenses = uscite.filter(r => r.voce === cultoSettings.voceDefault);
+  const totCulto = cultoExpenses.reduce((s, r) => s + r.importo, 0);
+  const cultiWithP = localCulto.cultiAnno.filter(c => c.partecipanti > 0);
+  const avgP = cultiWithP.length > 0 ? cultiWithP.reduce((s, c) => s + c.partecipanti, 0) / cultiWithP.length : 0;
+  const costPerPerson = avgP > 0 ? totCulto / avgP : 0;
+  const costPerCulto = localCulto.cultiAnno.length > 0 ? totCulto / localCulto.cultiAnno.length : 0;
+  const saveCulto = () => { setCultoSettings(localCulto); setSaved(true); setTimeout(() => setSaved(false), 2000); };
+
+  const th = { padding: "10px 12px", textAlign: "left", fontSize: 11, fontWeight: 700, color: P.textMuted, textTransform: "uppercase", letterSpacing: "0.3px", borderBottom: `2px solid ${P.border}`, whiteSpace: "nowrap" };
+  const td = { padding: "9px 12px", fontSize: 13, color: P.text, borderBottom: `1px solid ${P.border}` };
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 6, marginBottom: 20, overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
+        {[["voci", "Analisi per Voce"], ["mensile", "Trend Mensile"], ["culto", "Analisi Culto"]].map(([k, l]) => (
+          <button key={k} onClick={() => setSubTab(k)} style={{ ...baseBtn, padding: mob ? "7px 12px" : "8px 16px", fontSize: mob ? 12 : 13, background: subTab === k ? P.purple : P.bg, color: subTab === k ? P.white : P.textMuted, borderRadius: 8, flexShrink: 0, whiteSpace: "nowrap" }}>{l}</button>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 20, alignItems: "center", flexWrap: "wrap" }}>
+        <span style={{ fontSize: 12, fontWeight: 700, color: P.textMuted, textTransform: "uppercase" }}>Anno:</span>
+        <button onClick={() => setFilterYear("all")} style={{ ...baseBtn, padding: mob ? "4px 10px" : "5px 12px", fontSize: mob ? 12 : 13, background: filterYear === "all" ? P.purple : P.bg, color: filterYear === "all" ? P.white : P.textMuted, borderRadius: 6 }}>Tutti</button>
+        {allYears.map(y => <button key={y} onClick={() => setFilterYear(String(y))} style={{ ...baseBtn, padding: mob ? "4px 10px" : "5px 12px", fontSize: mob ? 12 : 13, background: filterYear === String(y) ? P.purple : P.bg, color: filterYear === String(y) ? P.white : P.textMuted, borderRadius: 6 }}>{y}</button>)}
+      </div>
+      {subTab === "voci" && (<>
+        <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr" : "1fr 1fr 1fr", gap: mob ? 8 : 14, marginBottom: mob ? 14 : 20 }}>
+          <BalanceCard label="Totale Entrate" amount={totEntrate} color={P.success} bg={P.successLight} />
+          <BalanceCard label="Totale Uscite" amount={totUscite} color={P.danger} bg={P.dangerLight} />
+          <BalanceCard label="Bilancio" amount={totEntrate - totUscite} color={totEntrate - totUscite >= 0 ? P.primaryDark : P.danger} bg={totEntrate - totUscite >= 0 ? P.primaryLight : P.dangerLight} />
+        </div>
+        {mob ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {voceArr.length === 0 && <div style={{ textAlign: "center", color: P.textMuted, padding: 30, background: P.white, borderRadius: 12 }}>Nessuna uscita registrata</div>}
+            {voceArr.map(([voce, v]) => {
+              const pct = totUscite > 0 ? (v.totale / totUscite * 100) : 0;
+              return (<div key={voce} style={{ background: P.white, borderRadius: 12, border: `1px solid ${P.border}`, padding: "12px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13, color: P.text }}>{voce}</span>
+                  <span style={{ fontWeight: 700, fontSize: 14, fontVariantNumeric: "tabular-nums" }}>{fmtEur(v.totale)}</span>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <span style={{ fontSize: 11, color: P.textMuted }}>{v.count} movimenti</span>
+                  <span style={{ fontSize: 12, color: P.purple, fontWeight: 600 }}>{fmt(pct, 1)}%</span>
+                </div>
+                <div style={{ background: P.border, borderRadius: 4, height: 12, overflow: "hidden" }}><div style={{ background: P.purple, height: "100%", width: `${pct}%`, borderRadius: 4 }}></div></div>
+              </div>);
+            })}
+          </div>
+        ) : (
+        <div style={{ borderRadius: 14, border: `1px solid ${P.border}`, background: P.white, overflow: "hidden" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr style={{ background: P.cardAlt }}>
+              <th style={th}>Voce di Spesa</th><th style={{ ...th, textAlign: "right" }}>N. Movimenti</th>
+              <th style={{ ...th, textAlign: "right" }}>Totale</th><th style={{ ...th, textAlign: "right" }}>% sul Totale</th><th style={th}>Distribuzione</th>
+            </tr></thead>
+            <tbody>
+              {voceArr.length === 0 && <tr><td colSpan={5} style={{ ...td, textAlign: "center", color: P.textMuted, padding: 30 }}>Nessuna uscita registrata</td></tr>}
+              {voceArr.map(([voce, v]) => {
+                const pct = totUscite > 0 ? (v.totale / totUscite * 100) : 0;
+                return (<tr key={voce}>
+                  <td style={{ ...td, fontWeight: 600 }}>{voce}</td><td style={{ ...td, textAlign: "right" }}>{v.count}</td>
+                  <td style={{ ...td, textAlign: "right", fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>{fmtEur(v.totale)}</td>
+                  <td style={{ ...td, textAlign: "right" }}>{fmt(pct, 1)}%</td>
+                  <td style={td}><div style={{ background: P.border, borderRadius: 4, height: 18, overflow: "hidden" }}><div style={{ background: P.purple, height: "100%", width: `${pct}%`, borderRadius: 4, transition: "width 0.5s" }}></div></div></td>
+                </tr>);
+              })}
+            </tbody>
+          </table>
+        </div>
+        )}
+      </>)}
+      {subTab === "mensile" && (<>
+        <div style={{ marginBottom: 16 }}>
+          <Label>Filtra per voce</Label>
+          <select value={selectedVoce} onChange={e => setSelectedVoce(e.target.value)} style={{ padding: "8px 12px", border: `1px solid ${P.border}`, borderRadius: 8, fontSize: 14, fontFamily: "inherit", minWidth: mob ? 0 : 200, width: mob ? "100%" : "auto" }}>
+            <option value="all">Tutte le voci</option>
+            {voci.map(v => <option key={v} value={v}>{v}</option>)}
+          </select>
+        </div>
+        <div style={{ borderRadius: mob ? 12 : 14, border: `1px solid ${P.border}`, background: P.white, padding: mob ? 14 : 24 }}>
+          {monthlyArr.length === 0 && <p style={{ textAlign: "center", color: P.textMuted }}>Nessun dato</p>}
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {monthlyArr.map(([key, val]) => {
+              const parts = key.split("-");
+              return (<div key={key} style={{ display: "grid", gridTemplateColumns: mob ? "60px 1fr 70px" : "100px 1fr 80px", gap: mob ? 8 : 12, alignItems: "center" }}>
+                <span style={{ fontSize: mob ? 11 : 13, color: P.textMuted, fontWeight: 600 }}>{monthNames[parseInt(parts[1]) - 1]} {mob ? "'" + parts[0].slice(2) : parts[0]}</span>
+                <div style={{ background: P.border, borderRadius: 6, height: 24, overflow: "hidden" }}><div style={{ background: `linear-gradient(90deg, ${P.purple}, ${P.accent})`, height: "100%", width: `${(val / maxMonthly * 100)}%`, borderRadius: 6, transition: "width 0.5s" }}></div></div>
+                <span style={{ fontSize: 13, fontWeight: 700, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{fmtEur(val)}</span>
+              </div>);
+            })}
+          </div>
+        </div>
+      </>)}
+      {subTab === "culto" && (<>
+        <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr" : "1fr 1fr 1fr", gap: mob ? 8 : 14, marginBottom: mob ? 14 : 20 }}>
+          <BalanceCard label={"Totale " + cultoSettings.voceDefault} amount={totCulto} color={P.purple} bg={P.purpleLight} />
+          <BalanceCard label="Costo Medio per Culto" amount={costPerCulto} color={P.blue} bg={P.blueLight} />
+          <BalanceCard label="Costo Medio a Persona" amount={costPerPerson} color={P.accent} bg={P.accentLight} />
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr" : "1fr 1fr", gap: mob ? 14 : 20 }}>
+          <div>
+            <h4 style={{ fontSize: 14, color: P.purple, fontWeight: 700, textTransform: "uppercase", marginBottom: 10 }}>{"Spese \"" + cultoSettings.voceDefault + "\""}</h4>
+            <div style={{ borderRadius: 14, border: `1px solid ${P.border}`, background: P.white, overflow: "hidden" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead><tr style={{ background: P.cardAlt }}><th style={th}>Data</th><th style={th}>Descrizione</th><th style={{ ...th, textAlign: "right" }}>Importo</th></tr></thead>
+                <tbody>
+                  {cultoExpenses.length === 0 && <tr><td colSpan={3} style={{ ...td, textAlign: "center", color: P.textMuted, padding: 20 }}>Nessuna spesa</td></tr>}
+                  {cultoExpenses.map(r => (<tr key={r.id}><td style={td}>{new Date(r.data).toLocaleDateString("it-IT")}</td><td style={td}>{r.descrizione}</td><td style={{ ...td, textAlign: "right", fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{fmtEur(r.importo)}</td></tr>))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h4 style={{ fontSize: 14, color: P.purple, fontWeight: 700, textTransform: "uppercase", margin: 0 }}>{"Culti dell'Anno"}</h4>
+              <button onClick={() => setLocalCulto({ ...localCulto, cultiAnno: [...localCulto.cultiAnno, { id: Date.now(), nome: "Culto " + (localCulto.cultiAnno.length + 1), data: "", partecipanti: 0 }] })} style={{ ...baseBtn, background: P.purpleLight, color: P.purple, padding: "4px 12px", fontSize: 12 }}>+ Aggiungi</button>
+            </div>
+            {localCulto.cultiAnno.map((c, i) => (
+              <div key={c.id} style={{ background: P.white, border: `1px solid ${P.border}`, borderRadius: 10, padding: 14, marginBottom: 8 }}>
+                <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+                  <div style={{ flex: 1 }}><Label>Nome</Label><Input value={c.nome} onChange={e => { const nc = [...localCulto.cultiAnno]; nc[i] = { ...nc[i], nome: e.target.value }; setLocalCulto({ ...localCulto, cultiAnno: nc }); }} /></div>
+                  <button onClick={() => setLocalCulto({ ...localCulto, cultiAnno: localCulto.cultiAnno.filter((_, j) => j !== i) })} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "4px 10px", fontSize: 12, alignSelf: "flex-end" }}>X</button>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <div><Label>Data</Label><Input type="date" value={c.data} onChange={e => { const nc = [...localCulto.cultiAnno]; nc[i] = { ...nc[i], data: e.target.value }; setLocalCulto({ ...localCulto, cultiAnno: nc }); }} /></div>
+                  <div><Label>Partecipanti</Label><Input type="number" value={c.partecipanti} onChange={e => { const nc = [...localCulto.cultiAnno]; nc[i] = { ...nc[i], partecipanti: parseInt(e.target.value) || 0 }; setLocalCulto({ ...localCulto, cultiAnno: nc }); }} /></div>
+                </div>
+              </div>
+            ))}
+            <div style={{ marginTop: 10 }}><Label>Voce da analizzare</Label><Select value={localCulto.voceDefault} onChange={e => setLocalCulto({ ...localCulto, voceDefault: e.target.value })} options={voceOptions} /></div>
+            <div style={{ marginTop: 14, textAlign: "right" }}>
+              <button onClick={saveCulto} style={{ ...baseBtn, background: saved ? P.success : P.purple, color: P.white }}>{saved ? "\u2713 Salvato!" : "Salva Impostazioni Culto"}</button>
+            </div>
+            {avgP > 0 && (
+              <div style={{ background: P.purpleLight, borderRadius: 10, padding: 14, marginTop: 14, fontSize: 13, color: P.purple }}>
+                <strong>Riepilogo:</strong> Media {fmt(avgP, 0)} partecipanti per culto {" · "} {localCulto.cultiAnno.length} culti/anno {" · "} Costo medio {fmtEur(costPerPerson)} a persona
+              </div>
+            )}
+          </div>
+        </div>
+      </>)}
+    </div>
+  );
+}
+
+// HOMEPAGE
+function HomePage({ onNavigate }) {
+  const mob = useIsMobile();
+  const [time, setTime] = useState(new Date());
+  useEffect(() => { const t = setInterval(() => setTime(new Date()), 60000); return () => clearInterval(t); }, []);
+  const dateStr = time.toLocaleDateString("it-IT", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+
+  const quickLinks = [
+    { key: "bollette", icon: ICONS.receipt, label: "Bollette", desc: "Luce, acqua, gas", color: "#D9A441", bg: "#FBF3E0" },
+    { key: "metano", icon: ICONS.gas, label: "Ripartizione Gas", desc: "Adunanza/Abitazione", color: P.primary, bg: P.primaryLight },
+    { key: "franco", icon: ICONS.wallet, label: "Spese Correnti", desc: "Fondocassa Franco", color: P.accent, bg: P.accentLight },
+    { key: "annalisa", icon: ICONS.heart, label: "Donazioni", desc: "Fondocassa Annalisa", color: P.blue, bg: P.blueLight },
+    { key: "stats", icon: ICONS.chart, label: "Statistiche", desc: "Analisi e report", color: P.purple, bg: P.purpleLight },
+  ];
+
+  return (
+    <div>
+      <div style={{ background: `linear-gradient(135deg, ${P.primaryDark} 0%, ${P.primary} 40%, ${P.blue} 100%)`, borderRadius: mob ? 14 : 20, padding: mob ? "28px 22px" : "48px 52px", marginBottom: mob ? 20 : 32, position: "relative", overflow: "hidden" }}>
+        <div style={{ position: "absolute", top: -40, right: -40, width: 200, height: 200, borderRadius: "50%", background: "rgba(255,255,255,0.05)" }}></div>
+        <div style={{ position: "relative", zIndex: 1 }}>
+          <p style={{ color: "rgba(255,255,255,0.6)", fontSize: mob ? 11 : 13, fontWeight: 600, textTransform: "uppercase", letterSpacing: 2, margin: "0 0 8px" }}>{dateStr}</p>
+          <h1 style={{ fontFamily: "'Playfair Display', serif", fontSize: mob ? 28 : 36, color: P.white, margin: "0 0 4px", fontWeight: 700 }}>Pace</h1>
+          <p style={{ color: "rgba(255,255,255,0.7)", fontSize: mob ? 14 : 16, margin: 0 }}>Chiesa Evangelica di Levane</p>
+        </div>
+      </div>
+
+      <div style={{ background: P.cardAlt, borderRadius: mob ? 12 : 16, padding: mob ? "18px 18px" : "24px 32px", marginBottom: mob ? 20 : 32, border: `1px solid ${P.border}`, textAlign: "center" }}>
+        <p style={{ fontSize: mob ? 13 : 15, color: P.text, lineHeight: 1.8, margin: 0 }}>
+          {"Questo gestionale nasce per servire la nostra comunità con trasparenza e semplicità. Ogni entrata ed uscita è registrata con cura, perché la buona amministrazione è un atto di servizio verso Dio e verso i fratelli."}
+        </p>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr" : "1fr 1fr", gap: mob ? 14 : 20, marginBottom: mob ? 20 : 32 }}>
+        {[
+          { text: "Fanciulli, non siate fanciulli di senno; ma siate bambini in malizia, e uomini compiuti in senno.", ref: "1 Corinzi 14:20", ci: 0 },
+          { text: "E non dimenticate la beneficenza e comunicazione, conciosacché per tali sacrifici si rende servigio grato a Dio.", ref: "Ebrei 13:16", ci: 1 },
+        ].map((v, i) => (
+          <div key={i} style={{ background: P.white, borderRadius: mob ? 14 : 18, padding: mob ? "22px 20px" : "32px 36px", position: "relative", border: `1px solid ${P.border}`, boxShadow: P.shadow }}>
+            <div style={{ position: "absolute", top: mob ? 8 : 14, left: mob ? 14 : 20, fontSize: mob ? 48 : 72, fontFamily: "'Playfair Display', serif", color: i === 0 ? P.primary + "18" : P.blue + "18", lineHeight: 1, userSelect: "none" }}>{"\u201C"}</div>
+            <div style={{ position: "relative", zIndex: 1 }}>
+              <p style={{ fontSize: mob ? 14 : 16, lineHeight: 1.7, color: P.text, fontStyle: "italic", margin: "0 0 12px", fontFamily: "'Playfair Display', serif", fontWeight: 400 }}>
+                {"«" + v.text + "»"}
+              </p>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ width: 24, height: 2, background: i === 0 ? P.primary : P.blue, borderRadius: 1 }}></div>
+                <span style={{ fontSize: mob ? 12 : 13, fontWeight: 700, letterSpacing: "0.5px", color: i === 0 ? P.primary : P.blue }}>{v.ref}</span>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <h2 style={{ fontFamily: "'Playfair Display', serif", fontSize: mob ? 18 : 20, color: P.text, margin: "0 0 12px" }}>Accesso Rapido</h2>
+      <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr 1fr" : "1fr 1fr 1fr 1fr", gap: mob ? 10 : 16 }}>
+        {quickLinks.map(link => (
+          <button key={link.key} onClick={() => onNavigate(link.key)}
+            style={{ background: P.white, border: `1px solid ${P.border}`, borderRadius: mob ? 12 : 16, padding: mob ? "18px 14px" : "28px 22px", cursor: "pointer", textAlign: "left", transition: "all 0.25s", fontFamily: "'Source Sans 3', sans-serif", position: "relative", overflow: "hidden" }}>
+            <div style={{ width: mob ? 36 : 48, height: mob ? 36 : 48, borderRadius: mob ? 10 : 14, background: link.bg, display: "flex", alignItems: "center", justifyContent: "center", marginBottom: mob ? 10 : 14 }}>
+              <Ic d={link.icon} size={mob ? 18 : 24} color={link.color} />
+            </div>
+            <div style={{ fontSize: mob ? 13 : 16, fontWeight: 700, color: P.text, marginBottom: 2 }}>{link.label}</div>
+            {!mob && <div style={{ fontSize: 13, color: P.textMuted }}>{link.desc}</div>}
+            <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: 3, background: link.color, opacity: 0.6, borderRadius: "0 0 16px 16px" }}></div>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// MAIN APP
+// USER MANAGEMENT PAGE (admin only)
+function UserManagementPage() {
+  const mob = useIsMobile();
+  const [users, setUsers] = useState(null);
+  const [loaded, setLoaded] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [editAdmin, setEditAdmin] = useState(null);
+  const [editViewer, setEditViewer] = useState(false);
+  const [editRegCode, setEditRegCode] = useState(false);
+  const [removeIdx, setRemoveIdx] = useState(null);
+  const [form, setForm] = useState({});
+  const [regCodeForm, setRegCodeForm] = useState("");
+  const [showPass, setShowPass] = useState({});
+  const [showRegCode, setShowRegCode] = useState(false);
+
+  useEffect(() => { (async () => {
+    try { const u = await load(KEYS.users, DEFAULT_USERS); setUsers(u); }
+    catch (e) { console.error(e); setUsers(DEFAULT_USERS); }
+    setLoaded(true);
+  })(); }, []);
+
+  const saveUsersData = async (newUsers) => {
+    setUsers(newUsers);
+    await save(KEYS.users, newUsers);
+    setSaved(true); setTimeout(() => setSaved(false), 2000);
+  };
+
+  const openEditAdmin = (idx) => { setEditAdmin(idx); setForm({ ...users.admins[idx] }); };
+  const saveAdmin = () => {
+    if (!form.username.trim()) return;
+    const nu = { ...users, admins: users.admins.map((a, i) => i === editAdmin ? { ...form, username: form.username.trim(), email: (form.email || "").trim(), nome: (form.nome || "").trim(), registered: true } : a) };
+    saveUsersData(nu); setEditAdmin(null); setForm({});
+  };
+  const removeAdmin = () => {
+    const nu = { ...users, admins: users.admins.map((a, i) => i === removeIdx ? { username: "", password: "", email: "", nome: "", registered: false } : a) };
+    saveUsersData(nu); setRemoveIdx(null);
+  };
+
+  const openEditViewer = () => { setEditViewer(true); setForm({ ...users.viewer }); };
+  const saveViewer = () => {
+    if (!form.username.trim() || !form.password.trim()) return;
+    const nu = { ...users, viewer: { ...form, username: form.username.trim(), label: (form.label || "").trim() } };
+    saveUsersData(nu); setEditViewer(false); setForm({});
+  };
+
+  const saveRegCode = () => {
+    if (!regCodeForm.trim()) return;
+    const nu = { ...users, registrationCode: regCodeForm.trim() };
+    saveUsersData(nu); setEditRegCode(false); setRegCodeForm("");
+  };
+
+  const exportBackup = async () => {
+    const dump = {};
+    for (const k of Object.values(KEYS)) { dump[k] = await load(k, null); }
+    const payload = { _app: "gestionale-chiesa-levane", _versione: 1, _data: new Date().toISOString(), dati: dump };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = "backup-gestionale-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const importBackup = async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    if (!window.confirm("Ripristinare il backup? Tutti i dati attuali (bollette, ripartizione gas, fondocasse, utenti) verranno sostituiti. Gli allegati PDF già presenti restano invariati.")) { e.target.value = ""; return; }
+    try {
+      const parsed = JSON.parse(await file.text());
+      const dati = parsed.dati || parsed.data;
+      if (!dati) throw new Error("Struttura non riconosciuta");
+      for (const [k, v] of Object.entries(dati)) { if (v !== null && v !== undefined) await save(k, v); }
+      alert("Backup ripristinato. La pagina verrà ricaricata.");
+      window.location.reload();
+    } catch (err) {
+      alert("File di backup non valido: " + err.message);
+    }
+    e.target.value = "";
+  };
+
+  if (!loaded || !users) return <div style={{ padding: 40, textAlign: "center", color: P.textMuted }}>Caricamento...</div>;
+
+  const registeredAdmins = users.admins.filter(a => a.registered);
+  const freeSlots = users.admins.filter(a => !a.registered).length;
+  const inputStyle = { width: "100%", padding: "10px 12px", border: `1.5px solid ${P.border}`, borderRadius: 8, fontSize: 14, fontFamily: "'Source Sans 3',sans-serif", outline: "none", boxSizing: "border-box" };
+
+  return (
+    <div>
+      {saved && <div style={{ background: P.successLight, color: P.success, padding: "10px 16px", borderRadius: 10, marginBottom: 16, fontSize: 13, fontWeight: 600 }}>Modifiche salvate!</div>}
+
+      {/* REGISTRATION CODE */}
+      <div style={{ background: P.white, borderRadius: mob ? 12 : 14, border: `1px solid ${P.border}`, padding: mob ? 16 : 24, marginBottom: mob ? 14 : 20 }}>
+        <h3 style={{ fontSize: mob ? 15 : 16, fontWeight: 700, color: P.accent, margin: "0 0 6px", fontFamily: "'Playfair Display', serif" }}>Codice di Registrazione</h3>
+        <p style={{ fontSize: mob ? 12 : 13, color: P.textMuted, margin: "0 0 14px" }}>Questo codice serve ai nuovi admin per registrarsi dalla schermata di login.</p>
+        <div style={{ display: "flex", alignItems: "center", gap: mob ? 8 : 12, background: P.accentLight, borderRadius: 10, padding: mob ? "10px 12px" : "12px 18px", flexWrap: mob ? "wrap" : "nowrap" }}>
+          <button onClick={() => setShowRegCode(s => !s)} style={{ background: "none", border: `1.5px dashed ${P.accent}`, borderRadius: 8, padding: mob ? "6px 12px" : "8px 16px", cursor: "pointer", fontFamily: "'Source Code Pro', monospace", fontSize: mob ? 14 : 16, fontWeight: 600, color: P.accent, flex: 1, textAlign: "left", display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{showRegCode ? (users.registrationCode || "levane2025admin") : "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"}</span>
+            <span style={{ fontSize: 11, fontWeight: 400, fontFamily: "'Source Sans 3', sans-serif", color: P.textMuted, marginLeft: "auto", flexShrink: 0 }}>{showRegCode ? "nascondi" : "mostra"}</span>
+          </button>
+          <button onClick={() => { setEditRegCode(true); setRegCodeForm(users.registrationCode || "levane2025admin"); }} style={{ ...baseBtn, background: P.accent, color: P.white, padding: "8px 16px", fontSize: 12, flexShrink: 0 }}>Cambia</button>
+        </div>
+      </div>
+
+      {/* ADMIN ACCOUNTS */}
+      <div style={{ background: P.white, borderRadius: mob ? 12 : 14, border: `1px solid ${P.border}`, padding: mob ? 16 : 24, marginBottom: mob ? 14 : 20 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+          <div>
+            <h3 style={{ fontSize: mob ? 15 : 16, fontWeight: 700, color: P.primary, margin: "0 0 4px", fontFamily: "'Playfair Display', serif" }}>Amministratori</h3>
+            <p style={{ fontSize: mob ? 12 : 13, color: P.textMuted, margin: 0 }}>{registeredAdmins.length}/3 registrati {freeSlots > 0 && <span style={{ color: P.primary }}>({freeSlots} {freeSlots === 1 ? "posto libero" : "posti liberi"})</span>}</p>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {users.admins.map((admin, idx) => (
+            <div key={idx} style={{ display: "flex", flexDirection: mob ? "column" : "row", alignItems: mob ? "stretch" : "center", justifyContent: "space-between", background: admin.registered ? P.cardAlt : P.bg, borderRadius: 10, padding: mob ? "12px 14px" : "14px 18px", border: `1px solid ${admin.registered ? P.border : P.border}`, opacity: admin.registered ? 1 : 0.6, gap: mob ? 10 : 0 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                {admin.registered ? (<>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                    <div style={{ width: mob ? 28 : 32, height: mob ? 28 : 32, borderRadius: 8, background: P.primaryLight, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                      <Ic d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z" size={mob ? 14 : 16} color={P.primary} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: mob ? 13 : 14, fontWeight: 700, color: P.text }}>{admin.nome}</div>
+                      <div style={{ fontSize: mob ? 11 : 12, color: P.textMuted }}>@{admin.username}</div>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: mob ? 11 : 12, color: P.textMuted, marginLeft: mob ? 0 : 40, marginTop: mob ? 4 : 0, display: "flex", flexWrap: "wrap", gap: mob ? 6 : 0, alignItems: "center" }}>
+                    <span>Pwd: <button onClick={() => setShowPass(p => ({ ...p, [idx]: !p[idx] }))} style={{ fontFamily: "'Source Code Pro', monospace", background: P.bg, padding: "2px 6px", borderRadius: 4, cursor: "pointer", border: `1px solid ${P.border}`, fontSize: 11, color: P.text }}>{showPass[idx] ? admin.password : "\u2022\u2022\u2022\u2022\u2022\u2022"}</button></span>
+                    {admin.email ? <span style={{ marginLeft: mob ? 0 : 12 }}>{admin.email}</span> : <span style={{ marginLeft: mob ? 0 : 12, color: P.accent, fontStyle: "italic" }}>No email</span>}
+                  </div>
+                </>) : (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div style={{ width: 32, height: 32, borderRadius: 8, background: P.border, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                      <Ic d={ICONS.plus} size={16} color={P.textMuted} />
+                    </div>
+                    <span style={{ fontSize: 14, color: P.textMuted, fontStyle: "italic" }}>Slot {idx + 1} - In attesa di registrazione</span>
+                  </div>
+                )}
+              </div>
+              {admin.registered && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button onClick={() => openEditAdmin(idx)} style={{ ...baseBtn, background: P.primaryLight, color: P.primary, padding: "6px 14px", fontSize: 12 }}>Modifica</button>
+                  <button onClick={() => setRemoveIdx(idx)} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "6px 14px", fontSize: 12 }}>Rimuovi</button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* VIEWER ACCOUNT */}
+      <div style={{ background: P.white, borderRadius: mob ? 12 : 14, border: `1px solid ${P.border}`, padding: mob ? 16 : 24, marginBottom: mob ? 14 : 20 }}>
+        <h3 style={{ fontSize: mob ? 15 : 16, fontWeight: 700, color: P.second, margin: "0 0 6px", fontFamily: "'Playfair Display', serif" }}>Accesso Visualizzazione</h3>
+        <p style={{ fontSize: mob ? 12 : 13, color: P.textMuted, margin: "0 0 16px" }}>Account condiviso per chi deve solo consultare i dati.</p>
+        <div style={{ display: "flex", flexDirection: mob ? "column" : "row", alignItems: mob ? "stretch" : "center", justifyContent: "space-between", background: P.secondLight, borderRadius: 10, padding: mob ? "12px 14px" : "14px 18px", border: `1px solid ${P.border}`, gap: mob ? 10 : 0 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: mob ? 13 : 14, fontWeight: 700, color: P.text }}>{users.viewer.label || "Utente Visualizzazione"}</div>
+            <div style={{ fontSize: mob ? 12 : 13, color: P.textMuted, marginTop: 4, display: "flex", flexWrap: "wrap", gap: mob ? 4 : 0, alignItems: "center" }}>
+              <span>@{users.viewer.username}</span>
+              <span style={{ margin: mob ? "0 4px" : "0 8px" }}>·</span>
+              <span>Pwd: <button onClick={() => setShowPass(p => ({ ...p, viewer: !p.viewer }))} style={{ fontFamily: "'Source Code Pro', monospace", background: P.white, padding: "2px 6px", borderRadius: 4, cursor: "pointer", border: `1px solid ${P.border}`, fontSize: 11, color: P.text }}>{showPass.viewer ? users.viewer.password : "\u2022\u2022\u2022\u2022\u2022\u2022"}</button></span>
+            </div>
+          </div>
+          <button onClick={openEditViewer} style={{ ...baseBtn, background: P.secondLight, color: P.second, padding: "8px 16px", fontSize: 13, border: `1.5px solid ${P.second}` }}>Modifica</button>
+        </div>
+      </div>
+
+      {/* BACKUP */}
+      <div style={{ background: P.white, borderRadius: mob ? 12 : 14, border: `1px solid ${P.border}`, padding: mob ? 16 : 24, marginBottom: mob ? 14 : 20 }}>
+        <h3 style={{ fontSize: mob ? 15 : 16, fontWeight: 700, color: P.purple, margin: "0 0 6px", fontFamily: "'Playfair Display', serif" }}>Backup Dati</h3>
+        <p style={{ fontSize: mob ? 12 : 13, color: P.textMuted, margin: "0 0 14px" }}>I dati sono salvati solo in questo browser. Esporta regolarmente un backup per non perdere nulla (es. se cambi dispositivo o svuoti la cache). Il backup include tutti i dati testuali; gli allegati PDF restano nel browser.</p>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <button onClick={exportBackup} style={{ ...baseBtn, background: P.purple, color: P.white, display: "flex", alignItems: "center", gap: 6, flex: mob ? 1 : "none", justifyContent: "center" }}>
+            <Ic d={ICONS.download} size={16} color={P.white} /> Esporta Backup
+          </button>
+          <label style={{ ...baseBtn, background: P.purpleLight, color: P.purple, display: "flex", alignItems: "center", gap: 6, cursor: "pointer", flex: mob ? 1 : "none", justifyContent: "center" }}>
+            <Ic d={ICONS.upload} size={16} color={P.purple} /> Ripristina
+            <input type="file" accept="application/json" onChange={importBackup} style={{ display: "none" }} />
+          </label>
+        </div>
+      </div>
+
+      {/* INFO BOX */}
+      <div style={{ background: P.primaryLight, borderRadius: 10, padding: 16, fontSize: 13, color: P.primaryDark }}>
+        <strong>Come funziona:</strong> I nuovi admin si registrano dalla schermata di login usando il codice di registrazione (max 3 admin). Per recuperare la password serve l'email associata al proprio account. Se un admin lascia, puoi rimuoverlo per liberare il posto.
+      </div>
+
+      {/* MODALS */}
+      <Modal open={editAdmin !== null} onClose={() => { setEditAdmin(null); setForm({}); }} title="Modifica Amministratore">
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div><Label>Nome</Label><Input value={form.nome || ""} onChange={e => setForm({ ...form, nome: e.target.value })} placeholder="Nome e cognome" /></div>
+          <div><Label>Username</Label><Input value={form.username || ""} onChange={e => setForm({ ...form, username: e.target.value })} /></div>
+          <div><Label>Password</Label><input type="text" value={form.password || ""} onChange={e => setForm({ ...form, password: e.target.value })} style={inputStyle} /></div>
+          <div><Label>Email (per recupero password)</Label><Input type="email" value={form.email || ""} onChange={e => setForm({ ...form, email: e.target.value })} placeholder="email@esempio.com" /></div>
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+          <button onClick={() => { setEditAdmin(null); setForm({}); }} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={saveAdmin} style={{ ...baseBtn, background: P.primary, color: P.white }}>Salva</button>
+        </div>
+      </Modal>
+
+      <Modal open={editViewer} onClose={() => { setEditViewer(false); setForm({}); }} title="Modifica Accesso Visualizzazione">
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div><Label>Etichetta</Label><Input value={form.label || ""} onChange={e => setForm({ ...form, label: e.target.value })} placeholder="es. Utente Visualizzazione" /></div>
+          <div><Label>Username</Label><Input value={form.username || ""} onChange={e => setForm({ ...form, username: e.target.value })} /></div>
+          <div><Label>Password</Label><input type="text" value={form.password || ""} onChange={e => setForm({ ...form, password: e.target.value })} style={inputStyle} /></div>
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+          <button onClick={() => { setEditViewer(false); setForm({}); }} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={saveViewer} style={{ ...baseBtn, background: P.second, color: P.white }}>Salva</button>
+        </div>
+      </Modal>
+
+      <Modal open={editRegCode} onClose={() => setEditRegCode(false)} title="Modifica Codice di Registrazione">
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ background: P.accentLight, borderRadius: 10, padding: 14, fontSize: 13, color: P.accent }}>
+            Cambiando il codice, chi non lo conosce non potrà più registrarsi. Comunica il nuovo codice solo a chi deve registrarsi.
+          </div>
+          <div><Label>Nuovo Codice</Label><Input value={regCodeForm} onChange={e => setRegCodeForm(e.target.value)} placeholder="Nuovo codice segreto" /></div>
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+          <button onClick={() => setEditRegCode(false)} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={saveRegCode} style={{ ...baseBtn, background: P.accent, color: P.white }}>Salva</button>
+        </div>
+      </Modal>
+
+      <Modal open={removeIdx !== null} onClose={() => setRemoveIdx(null)} title="Rimuovi Amministratore">
+        <p style={{ fontSize: 14, color: P.text, margin: "0 0 8px" }}>
+          Sei sicuro di voler rimuovere <strong>{removeIdx !== null && users.admins[removeIdx]?.nome}</strong>?
+        </p>
+        <p style={{ fontSize: 13, color: P.textMuted, margin: "0 0 20px" }}>Lo slot verrà liberato e un nuovo admin potrà registrarsi al suo posto.</p>
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+          <button onClick={() => setRemoveIdx(null)} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={removeAdmin} style={{ ...baseBtn, background: P.danger, color: P.white }}>Rimuovi</button>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+// BOLLETTE ARCHIVE PAGE
+const BOLLETTE_TIPI = [
+  { key: "luce", label: "Luce", icon: ICONS.bolt, color: "#D9A441", colorLight: "#FBF3E0" },
+  { key: "acqua", label: "Acqua", icon: ICONS.drop, color: "#4A8DB7", colorLight: "#E6F2F8" },
+  { key: "gas", label: "Gas", icon: ICONS.gas, color: "#C4915E", colorLight: "#FFF3E6" },
+];
+
+function bolletteStato(b) {
+  if (b.dataPagamento) return { label: "Pagata", color: P.success, bg: P.successLight };
+  if (b.dataScadenza && new Date(b.dataScadenza) < new Date(new Date().toDateString())) return { label: "Scaduta", color: P.danger, bg: P.dangerLight };
+  return { label: "Da pagare", color: P.accent, bg: P.accentLight };
+}
+
+function BolletteArchivePage({ data, setData, isAdmin }) {
+  const mob = useIsMobile();
+  const [tipo, setTipo] = useState("luce");
+  const [showForm, setShowForm] = useState(false);
+  const [editId, setEditId] = useState(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const emptyForm = { numero: "", dataEmissione: "", dataScadenza: "", dataPagamento: "", importo: "", fileId: null, fileName: "", fileType: "", fileSize: 0 };
+  const [form, setForm] = useState(emptyForm);
+
+  const tipoInfo = BOLLETTE_TIPI.find(t => t.key === tipo);
+  const list = data.filter(b => b.tipo === tipo).sort((a, b) => new Date(b.dataEmissione || 0) - new Date(a.dataEmissione || 0));
+
+  const totDaPagare = list.filter(b => !b.dataPagamento).reduce((s, b) => s + (parseFloat(b.importo) || 0), 0);
+  const totPagato = list.filter(b => b.dataPagamento).reduce((s, b) => s + (parseFloat(b.importo) || 0), 0);
+  const nScadute = list.filter(b => bolletteStato(b).label === "Scaduta").length;
+
+  const openNew = () => { setForm(emptyForm); setEditId(null); setShowForm(true); };
+  const openEdit = (b) => { setForm({ ...b, importo: String(b.importo) }); setEditId(b.id); setShowForm(true); };
+
+  const handleFile = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { alert("File troppo grande (max 8 MB). Comprimi il PDF o riduci la risoluzione della scansione."); return; }
+    setUploading(true);
+    try {
+      const newId = "f_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+      if (form.fileId) await fileDelete(form.fileId);
+      await fileSave(newId, file);
+      setForm(f => ({ ...f, fileId: newId, fileName: file.name, fileType: file.type, fileSize: file.size }));
+    } catch (err) {
+      alert("Errore nel caricamento del file: " + err.message);
+    }
+    setUploading(false);
+  };
+
+  const removeFile = async () => {
+    if (form.fileId) await fileDelete(form.fileId);
+    setForm(f => ({ ...f, fileId: null, fileName: "", fileType: "", fileSize: 0 }));
+  };
+
+  const handleSave = () => {
+    const rec = { ...form, importo: parseFloat(form.importo) || 0, tipo };
+    if (editId) setData(data.map(b => b.id === editId ? { ...rec, id: editId } : b));
+    else setData([...data, { ...rec, id: Date.now() }]);
+    setShowForm(false); setEditId(null); setForm(emptyForm);
+  };
+
+  const handleDelete = async (id) => {
+    const b = data.find(x => x.id === id);
+    if (b && b.fileId) await fileDelete(b.fileId);
+    setData(data.filter(x => x.id !== id));
+    setDeleteConfirmId(null);
+  };
+
+  const fmtSize = (s) => s > 1024 * 1024 ? (s / 1024 / 1024).toFixed(1) + " MB" : Math.round(s / 1024) + " KB";
+  const th = { padding: "10px 12px", textAlign: "left", fontSize: 11, fontWeight: 700, color: P.textMuted, textTransform: "uppercase", letterSpacing: "0.3px", borderBottom: `2px solid ${P.border}`, whiteSpace: "nowrap" };
+  const td = { padding: "9px 12px", fontSize: 13, color: P.text, borderBottom: `1px solid ${P.border}` };
+
+  return (
+    <div>
+      {/* Sub-tabs luce / acqua / gas */}
+      <div style={{ display: "flex", gap: mob ? 6 : 10, marginBottom: 20 }}>
+        {BOLLETTE_TIPI.map(t => (
+          <button key={t.key} onClick={() => setTipo(t.key)} style={{
+            ...baseBtn, flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+            padding: mob ? "10px 6px" : "12px 16px", fontSize: mob ? 13 : 14,
+            background: tipo === t.key ? t.color : P.white, color: tipo === t.key ? P.white : P.textMuted,
+            border: `1.5px solid ${tipo === t.key ? t.color : P.border}`, borderRadius: 10,
+          }}>
+            <Ic d={t.icon} size={mob ? 16 : 18} color={tipo === t.key ? P.white : t.color} /> {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Summary cards */}
+      <div style={{ display: "grid", gridTemplateColumns: mob ? "1fr 1fr 1fr" : "1fr 1fr 1fr auto", gap: mob ? 8 : 14, marginBottom: mob ? 14 : 20, alignItems: "start" }}>
+        <BalanceCard label="Da Pagare" amount={totDaPagare} color={P.accent} bg={P.accentLight} />
+        <BalanceCard label="Totale Pagato" amount={totPagato} color={P.success} bg={P.successLight} />
+        <div style={{ background: nScadute > 0 ? P.dangerLight : P.cardAlt, borderRadius: mob ? 10 : 14, padding: mob ? "12px 14px" : "18px 22px", border: `1px solid ${nScadute > 0 ? P.danger : P.border}33` }}>
+          <div style={{ fontSize: mob ? 10 : 12, fontWeight: 700, color: nScadute > 0 ? P.danger : P.textMuted, textTransform: "uppercase", letterSpacing: "0.5px" }}>Scadute</div>
+          <div style={{ fontSize: mob ? 20 : 28, fontWeight: 700, color: nScadute > 0 ? P.danger : P.textMuted, marginTop: mob ? 3 : 6 }}>{nScadute}</div>
+        </div>
+        {isAdmin && !mob && (
+          <button onClick={openNew} style={{ ...baseBtn, background: tipoInfo.color, color: P.white, display: "flex", alignItems: "center", gap: 6, whiteSpace: "nowrap", alignSelf: "stretch" }}>
+            <Ic d={ICONS.plus} size={16} color={P.white} /> Nuova Bolletta
+          </button>
+        )}
+      </div>
+      {isAdmin && mob && (
+        <button onClick={openNew} style={{ ...baseBtn, background: tipoInfo.color, color: P.white, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, width: "100%", marginBottom: 14 }}>
+          <Ic d={ICONS.plus} size={16} color={P.white} /> Nuova Bolletta {tipoInfo.label}
+        </button>
+      )}
+
+      {/* MOBILE: cards */}
+      {mob ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {list.length === 0 && <div style={{ textAlign: "center", color: P.textMuted, padding: 30, background: P.white, borderRadius: 12, border: `1px solid ${P.border}` }}>Nessuna bolletta {tipoInfo.label.toLowerCase()}</div>}
+          {list.map(b => {
+            const st = bolletteStato(b);
+            return (
+              <div key={b.id} style={{ background: P.white, borderRadius: 12, border: `1px solid ${P.border}`, padding: "12px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 8 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: P.text }}>N. {b.numero || "—"}</div>
+                    <div style={{ fontSize: 11, color: P.textMuted, marginTop: 2 }}>Emessa: {b.dataEmissione ? new Date(b.dataEmissione).toLocaleDateString("it-IT") : "—"} · Scad: {b.dataScadenza ? new Date(b.dataScadenza).toLocaleDateString("it-IT") : "—"}</div>
+                  </div>
+                  <div style={{ textAlign: "right", flexShrink: 0 }}>
+                    <div style={{ fontSize: 16, fontWeight: 700, color: P.text }}>{fmtEur(b.importo)}</div>
+                    <span style={{ fontSize: 10, fontWeight: 700, color: st.color, background: st.bg, padding: "1px 8px", borderRadius: 5 }}>{st.label}</span>
+                  </div>
+                </div>
+                {b.dataPagamento && <div style={{ fontSize: 11, color: P.success, marginBottom: 6 }}>Pagata il {new Date(b.dataPagamento).toLocaleDateString("it-IT")}</div>}
+                <div style={{ display: "flex", gap: 6, justifyContent: "space-between", alignItems: "center", borderTop: `1px solid ${P.border}`, paddingTop: 8 }}>
+                  {b.fileId ? (
+                    <button onClick={() => fileOpen(b.fileId, b.fileName)} style={{ ...baseBtn, background: tipoInfo.colorLight, color: tipoInfo.color, padding: "5px 10px", fontSize: 11, display: "flex", alignItems: "center", gap: 4 }}>
+                      <Ic d={ICONS.eye} size={13} color={tipoInfo.color} /> Allegato
+                    </button>
+                  ) : <span style={{ fontSize: 11, color: P.textLight, fontStyle: "italic" }}>Nessun allegato</span>}
+                  {isAdmin && (
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button onClick={() => openEdit(b)} style={{ ...baseBtn, background: P.primaryLight, color: P.primary, padding: "5px 10px", fontSize: 11 }}>Modifica</button>
+                      <button onClick={() => setDeleteConfirmId(b.id)} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "5px 10px", fontSize: 11 }}>Elimina</button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        /* DESKTOP: table */
+        <div style={{ borderRadius: 14, border: `1px solid ${P.border}`, background: P.white, overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr style={{ background: P.cardAlt }}>
+              <th style={th}>N. Bolletta</th><th style={th}>Emissione</th><th style={th}>Scadenza</th><th style={th}>Pagamento</th>
+              <th style={{ ...th, textAlign: "right" }}>Importo</th><th style={{ ...th, textAlign: "center" }}>Stato</th>
+              <th style={{ ...th, textAlign: "center" }}>Allegato</th>{isAdmin && <th style={{ ...th, textAlign: "center" }}>Azioni</th>}
+            </tr></thead>
+            <tbody>
+              {list.length === 0 && <tr><td colSpan={isAdmin ? 8 : 7} style={{ ...td, textAlign: "center", color: P.textMuted, padding: 30 }}>Nessuna bolletta {tipoInfo.label.toLowerCase()} registrata</td></tr>}
+              {list.map(b => {
+                const st = bolletteStato(b);
+                return (
+                  <tr key={b.id}>
+                    <td style={{ ...td, fontWeight: 600 }}>{b.numero || "—"}</td>
+                    <td style={td}>{b.dataEmissione ? new Date(b.dataEmissione).toLocaleDateString("it-IT") : "—"}</td>
+                    <td style={td}>{b.dataScadenza ? new Date(b.dataScadenza).toLocaleDateString("it-IT") : "—"}</td>
+                    <td style={td}>{b.dataPagamento ? new Date(b.dataPagamento).toLocaleDateString("it-IT") : "—"}</td>
+                    <td style={{ ...td, textAlign: "right", fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>{fmtEur(b.importo)}</td>
+                    <td style={{ ...td, textAlign: "center" }}><span style={{ fontSize: 11, fontWeight: 700, color: st.color, background: st.bg, padding: "2px 10px", borderRadius: 5 }}>{st.label}</span></td>
+                    <td style={{ ...td, textAlign: "center" }}>
+                      {b.fileId ? <button onClick={() => fileOpen(b.fileId, b.fileName)} title={b.fileName} style={{ ...baseBtn, background: tipoInfo.colorLight, color: tipoInfo.color, padding: "4px 10px", fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}><Ic d={ICONS.eye} size={13} color={tipoInfo.color} /> Apri</button> : <span style={{ color: P.textLight, fontSize: 12 }}>—</span>}
+                    </td>
+                    {isAdmin && <td style={{ ...td, textAlign: "center" }}>
+                      <div style={{ display: "flex", gap: 4, justifyContent: "center" }}>
+                        <button onClick={() => openEdit(b)} style={{ ...baseBtn, background: P.primaryLight, color: P.primary, padding: "4px 10px", fontSize: 11 }}>Mod</button>
+                        <button onClick={() => setDeleteConfirmId(b.id)} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "4px 10px", fontSize: 11 }}>Elim</button>
+                      </div>
+                    </td>}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Delete confirm */}
+      <Modal open={deleteConfirmId !== null} onClose={() => setDeleteConfirmId(null)} title="Conferma eliminazione">
+        <p style={{ fontSize: 14, color: P.text, margin: "0 0 20px" }}>Eliminare questa bolletta e l'eventuale allegato? L'operazione non è reversibile.</p>
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+          <button onClick={() => setDeleteConfirmId(null)} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={() => handleDelete(deleteConfirmId)} style={{ ...baseBtn, background: P.danger, color: P.white }}>Elimina</button>
+        </div>
+      </Modal>
+
+      {/* Add/Edit form */}
+      <Modal open={showForm} onClose={() => { setShowForm(false); setEditId(null); }} title={(editId ? "Modifica" : "Nuova") + " Bolletta " + tipoInfo.label}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ display: "grid", gridTemplateColumns: window.innerWidth < 768 ? "1fr" : "1fr 1fr", gap: 12 }}>
+            <div><Label>Numero Bolletta</Label><Input value={form.numero} onChange={e => setForm({ ...form, numero: e.target.value })} placeholder="es. 5404071435" /></div>
+            <div><Label>Importo (€)</Label><Input type="number" step="0.01" value={form.importo} onChange={e => setForm({ ...form, importo: e.target.value })} placeholder="0,00" /></div>
+            <div><Label>Data Emissione</Label><Input type="date" value={form.dataEmissione} onChange={e => setForm({ ...form, dataEmissione: e.target.value })} /></div>
+            <div><Label>Data Scadenza</Label><Input type="date" value={form.dataScadenza} onChange={e => setForm({ ...form, dataScadenza: e.target.value })} /></div>
+            <div><Label>Data Pagamento (a mano)</Label><Input type="date" value={form.dataPagamento} onChange={e => setForm({ ...form, dataPagamento: e.target.value })} /></div>
+          </div>
+
+          {/* File upload */}
+          <div>
+            <Label>Allegato (PDF o foto/scansione)</Label>
+            {form.fileId ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, background: tipoInfo.colorLight, borderRadius: 8, padding: "10px 14px" }}>
+                <Ic d={ICONS.doc} size={20} color={tipoInfo.color} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: P.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{form.fileName}</div>
+                  <div style={{ fontSize: 11, color: P.textMuted }}>{fmtSize(form.fileSize)}</div>
+                </div>
+                <button onClick={() => fileOpen(form.fileId, form.fileName)} style={{ ...baseBtn, background: P.white, color: tipoInfo.color, padding: "5px 12px", fontSize: 12 }}>Apri</button>
+                <button onClick={removeFile} style={{ ...baseBtn, background: P.dangerLight, color: P.danger, padding: "5px 12px", fontSize: 12 }}>Rimuovi</button>
+              </div>
+            ) : (
+              <label style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, border: `2px dashed ${P.border}`, borderRadius: 10, padding: "22px 16px", cursor: "pointer", background: P.cardAlt }}>
+                <Ic d={ICONS.upload} size={26} color={tipoInfo.color} />
+                <span style={{ fontSize: 13, color: P.text, fontWeight: 600 }}>{uploading ? "Caricamento..." : "Tocca per caricare PDF o foto"}</span>
+                <span style={{ fontSize: 11, color: P.textMuted }}>Da telefono puoi scattare una foto o scegliere un file (max 8 MB)</span>
+                <input type="file" accept="application/pdf,image/*" onChange={handleFile} style={{ display: "none" }} disabled={uploading} />
+              </label>
+            )}
+          </div>
+
+          {form.fileId && (form.fileType || "").startsWith("image/") && (
+            <div style={{ fontSize: 12, color: P.textMuted, background: P.blueLight, borderRadius: 8, padding: "8px 12px" }}>
+              Suggerimento: apri l'allegato per rileggere i dati mentre li inserisci a mano.
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+          <button onClick={() => { setShowForm(false); setEditId(null); }} style={{ ...baseBtn, background: P.bg, color: P.textMuted }}>Annulla</button>
+          <button onClick={handleSave} disabled={uploading} style={{ ...baseBtn, background: tipoInfo.color, color: P.white, opacity: uploading ? 0.6 : 1 }}>Salva</button>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+function App() {
+  const [user, setUser] = useState(null);
+  const [page, setPage] = useState("home");
+  const [loaded, setLoaded] = useState(false);
+  const [metanoData, setMetanoData] = useState(METANO_INIT);
+  const [metanoSettings, setMetanoSettings] = useState(DEFAULT_METANO_SETTINGS);
+  const [francoData, setFrancoData] = useState([]);
+  const [annalisaData, setAnnalisaData] = useState([]);
+  const [cultoSettings, setCultoSettings] = useState(DEFAULT_CULTO_SETTINGS);
+  const [voceOptions, setVoceOptions] = useState(DEFAULT_VOCE);
+  const [bolletteData, setBolletteData] = useState([]);
+  const [connErr, setConnErr] = useState(false);
+
+  useEffect(() => { (async () => {
+    const ok = await checkConnection();
+    if (!ok) { setConnErr(true); return; } // NON abilita il salvataggio: evita di sovrascrivere i dati cloud
+    try {
+      const md = await load(KEYS.metanoData, null); const ms = await load(KEYS.metanoSettings, null);
+      const fd = await load(KEYS.francoData, null); const ad = await load(KEYS.annalisaData, null);
+      const cs = await load(KEYS.cultoSettings, null); const vo = await load(KEYS.voceOptions, null);
+      const bd = await load(KEYS.bolletteData, null);
+      if (md) setMetanoData(md); if (ms) setMetanoSettings(ms);
+      if (fd) setFrancoData(fd); if (ad) setAnnalisaData(ad); if (cs) setCultoSettings(cs);
+      if (vo) setVoceOptions(vo); if (bd) setBolletteData(bd);
+      setLoaded(true);
+    } catch (e) { console.error("load:", e); setConnErr(true); }
+  })(); }, []);
+
+  useEffect(() => { if (loaded) save(KEYS.metanoData, metanoData); }, [metanoData, loaded]);
+  useEffect(() => { if (loaded) save(KEYS.metanoSettings, metanoSettings); }, [metanoSettings, loaded]);
+  useEffect(() => { if (loaded) save(KEYS.francoData, francoData); }, [francoData, loaded]);
+  useEffect(() => { if (loaded) save(KEYS.annalisaData, annalisaData); }, [annalisaData, loaded]);
+  useEffect(() => { if (loaded) save(KEYS.cultoSettings, cultoSettings); }, [cultoSettings, loaded]);
+  useEffect(() => { if (loaded) save(KEYS.voceOptions, voceOptions); }, [voceOptions, loaded]);
+  useEffect(() => { if (loaded) save(KEYS.bolletteData, bolletteData); }, [bolletteData, loaded]);
+
+  const handleTransfer = (amount, desc, date) => {
+    const linkId = Date.now();
+    setAnnalisaData(prev => [...prev, { id: linkId, data: date, descrizione: desc + " \u2192 Spese Correnti (Franco)", voce: "Trasferimento", importo: amount, tipo: "uscita", linkedTransfer: linkId + 1 }].sort((a, b) => new Date(a.data) - new Date(b.data)));
+    setFrancoData(prev => [...prev, { id: linkId + 1, data: date, descrizione: desc + " \u2190 Donazioni (Annalisa)", voce: "Trasferimento", importo: amount, tipo: "entrata", linkedTransfer: linkId }].sort((a, b) => new Date(a.data) - new Date(b.data)));
+  };
+
+  const mob = useIsMobile();
+
+  if (connErr) return (
+    <div style={{ minHeight: "100vh", background: P.bg, display: "flex", alignItems: "center", justifyContent: "center", padding: 24, fontFamily: "'Source Sans 3', sans-serif" }}>
+      <div style={{ background: P.white, borderRadius: 18, padding: "32px 28px", maxWidth: 420, textAlign: "center", boxShadow: P.shadowLg }}>
+        <div style={{ width: 56, height: 56, borderRadius: 14, background: P.dangerLight, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 16px" }}>
+          <Ic d="M12 9v4 M12 17h.01 M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" size={28} color={P.danger} />
+        </div>
+        <h2 style={{ fontFamily: "'Playfair Display', serif", fontSize: 20, color: P.text, margin: "0 0 10px" }}>Database non raggiungibile</h2>
+        <p style={{ fontSize: 14, color: P.textMuted, lineHeight: 1.6, margin: "0 0 20px" }}>Non riesco a connettermi al database condiviso. Se usi il piano gratuito di Supabase, il progetto potrebbe essere <strong>in pausa per inattività</strong>: riattivalo dalla dashboard di Supabase (pulsante "Resume"), poi ricarica questa pagina.</p>
+        <button onClick={() => window.location.reload()} style={{ ...baseBtn, background: P.primary, color: P.white, width: "100%" }}>Riprova</button>
+      </div>
+    </div>
+  );
+
+  if (!user) return <LoginScreen onLogin={setUser} />;
+
+  const isAdmin = user.role === "admin";
+
+  const pages = [
+    { key: "home", label: "Home", icon: ICONS.home, color: P.primaryDark },
+    { key: "bollette", label: "Bollette", icon: ICONS.receipt, color: "#D9A441" },
+    { key: "metano", label: "Ripartizione Gas", icon: ICONS.gas, color: P.primary },
+    { key: "franco", label: "Spese Correnti", sub: "Franco", icon: ICONS.wallet, color: P.accent },
+    { key: "annalisa", label: "Donazioni", sub: "Annalisa", icon: ICONS.heart, color: P.blue },
+    { key: "stats", label: "Statistiche", icon: ICONS.chart, color: P.purple },
+    ...(isAdmin ? [{ key: "utenti", label: "Gestione Utenti", icon: ICONS.users, color: P.textMuted }] : []),
+  ];
+
+  return (
+    <div style={{ minHeight: "100vh", background: P.bg, fontFamily: "'Source Sans 3', sans-serif" }}>
+      <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@300;400;600;700&family=Playfair+Display:wght@600;700&family=Source+Code+Pro:wght@400;500&display=swap" rel="stylesheet" />
+      <style>{`
+        * { -webkit-tap-highlight-color: transparent; box-sizing: border-box; }
+        input, select, textarea { font-size: 16px !important; }
+        ::-webkit-scrollbar { display: none; }
+        body { -ms-overflow-style: none; scrollbar-width: none; overscroll-behavior: none; }
+      `}</style>
+
+      {mob ? (
+        /* ══ MOBILE LAYOUT ══ */
+        <div style={{ display: "flex", flexDirection: "column", minHeight: "100vh" }}>
+          {/* Top bar */}
+          <div style={{ background: P.white, borderBottom: `1px solid ${P.border}`, padding: "12px 16px", display: "flex", justifyContent: "space-between", alignItems: "center", position: "sticky", top: 0, zIndex: 100 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div style={{ width: 30, height: 30, borderRadius: 8, background: P.primaryLight, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <Ic d={ICONS.flame} size={16} color={P.primary} />
+              </div>
+              <div style={{ fontSize: 14, fontWeight: 700, fontFamily: "'Playfair Display', serif", color: P.text }}>Gestionale</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div style={{ fontSize: 11, color: P.textMuted, textAlign: "right" }}>
+                <strong style={{ fontSize: 12 }}>{user.nome || user.username}</strong>
+                <span style={{ display: "block", fontSize: 10, color: user.role === "admin" ? P.primary : P.second }}>{user.role === "admin" ? "Admin" : "Viewer"}</span>
+              </div>
+              <button onClick={() => setUser(null)} style={{ ...baseBtn, background: P.bg, color: P.textMuted, padding: "5px 10px", fontSize: 11 }}>Esci</button>
+            </div>
+          </div>
+
+          {/* Content */}
+          <main style={{ flex: 1, padding: "16px 14px", paddingBottom: 80, overflow: "auto" }}>
+            {page !== "home" && (
+              <h1 style={{ fontFamily: "'Playfair Display', serif", fontSize: 20, color: P.text, margin: "0 0 16px" }}>
+                {page === "bollette" && "\uD83E\uDDFE Bollette"}
+                {page === "metano" && "\u26FD Ripartizione Gas"}
+                {page === "franco" && "\uD83D\uDCBC Spese Correnti"}
+                {page === "annalisa" && "\uD83D\uDC9D Donazioni"}
+                {page === "stats" && "\uD83D\uDCCA Statistiche"}
+                {page === "utenti" && "\uD83D\uDC65 Utenti"}
+              </h1>
+            )}
+            {page === "home" && <HomePage onNavigate={setPage} />}
+            {page === "bollette" && <BolletteArchivePage data={bolletteData} setData={setBolletteData} isAdmin={isAdmin} />}
+            {page === "metano" && <MetanoPage data={metanoData} setData={setMetanoData} settings={metanoSettings} setSettings={setMetanoSettings} isAdmin={isAdmin} />}
+            {page === "franco" && <FondocassaPage data={francoData} setData={setFrancoData} title="Spese Correnti (Franco)" color={P.accent} colorLight={P.accentLight} otherName="Franco" isAnnalisa={false} voceOptions={voceOptions} setVoceOptions={setVoceOptions} isAdmin={isAdmin} />}
+            {page === "annalisa" && <FondocassaPage data={annalisaData} setData={setAnnalisaData} title="Donazioni (Annalisa)" color={P.blue} colorLight={P.blueLight} otherName="Franco" isAnnalisa={true} onTransfer={handleTransfer} voceOptions={voceOptions} setVoceOptions={setVoceOptions} isAdmin={isAdmin} />}
+            {page === "stats" && <StatistichePage francoData={francoData} annalisaData={annalisaData} cultoSettings={cultoSettings} setCultoSettings={setCultoSettings} voceOptions={voceOptions} />}
+            {page === "utenti" && isAdmin && <UserManagementPage />}
+          </main>
+
+          {/* Bottom tab bar */}
+          <nav style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: P.white, borderTop: `1px solid ${P.border}`, display: "flex", justifyContent: "space-around", alignItems: "center", padding: "6px 0 env(safe-area-inset-bottom, 6px)", zIndex: 100, boxShadow: "0 -2px 12px rgba(0,0,0,0.06)" }}>
+            {pages.map(p => (
+              <button key={p.key} onClick={() => setPage(p.key)} style={{
+                background: "none", border: "none", cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", gap: 2, padding: "4px 6px", minWidth: 0, flex: 1,
+              }}>
+                <Ic d={p.icon} size={20} color={page === p.key ? p.color : P.textMuted} />
+                <span style={{ fontSize: 9, fontWeight: page === p.key ? 700 : 500, color: page === p.key ? p.color : P.textMuted, fontFamily: "'Source Sans 3', sans-serif", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 60 }}>{p.label.split(" ")[0]}</span>
+              </button>
+            ))}
+          </nav>
+        </div>
+      ) : (
+        /* ══ DESKTOP LAYOUT ══ */
+        <div style={{ display: "flex", minHeight: "100vh" }}>
+          <nav style={{ width: 240, background: P.white, borderRight: `1px solid ${P.border}`, padding: "20px 0", display: "flex", flexDirection: "column", position: "sticky", top: 0, height: "100vh", flexShrink: 0 }}>
+            <div style={{ padding: "0 20px 24px", borderBottom: `1px solid ${P.border}`, marginBottom: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ width: 36, height: 36, borderRadius: 10, background: P.primaryLight, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <Ic d={ICONS.flame} size={20} color={P.primary} />
+                </div>
+                <div>
+                  <div style={{ fontSize: 15, fontWeight: 700, fontFamily: "'Playfair Display', serif", color: P.text }}>Gestionale</div>
+                  <div style={{ fontSize: 11, color: P.textMuted }}>Chiesa di Levane</div>
+                </div>
+              </div>
+            </div>
+            <div style={{ flex: 1, padding: "0 10px" }}>
+              {pages.map(p => (
+                <button key={p.key} onClick={() => setPage(p.key)} style={{
+                  ...baseBtn, width: "100%", textAlign: "left", display: "flex", alignItems: "center", gap: 10,
+                  padding: "11px 14px", marginBottom: 3, borderRadius: 10, fontSize: 14,
+                  background: page === p.key ? p.color + "15" : "transparent",
+                  color: page === p.key ? p.color : P.textMuted,
+                  fontWeight: page === p.key ? 700 : 500,
+                  borderLeft: page === p.key ? `3px solid ${p.color}` : "3px solid transparent",
+                }}>
+                  <Ic d={p.icon} size={18} color={page === p.key ? p.color : P.textMuted} />
+                  <div><div>{p.label}</div>{p.sub && <div style={{ fontSize: 11, opacity: 0.7 }}>{p.sub}</div>}</div>
+                </button>
+              ))}
+            </div>
+            <div style={{ padding: "12px 20px", borderTop: `1px solid ${P.border}` }}>
+              <div style={{ fontSize: 12, color: P.textMuted, marginBottom: 6 }}>
+                <strong>{user.nome || user.username}</strong>
+                <span style={{ display: "block", fontSize: 11, color: user.role === "admin" ? P.primary : P.second }}>{user.role === "admin" ? "Amministratore" : "Visualizzazione"}</span>
+              </div>
+              <button onClick={() => setUser(null)} style={{ ...baseBtn, background: P.bg, color: P.textMuted, padding: "6px 14px", fontSize: 12, width: "100%" }}>Esci</button>
+              <div style={{ textAlign: "center", fontSize: 10, color: P.textLight, marginTop: 8 }}>Rev. {APP_REV} · {APP_REV_DATE}</div>
+            </div>
+          </nav>
+          <main style={{ flex: 1, padding: "28px 32px", maxWidth: 1100, overflow: "auto" }}>
+            {page !== "home" && (
+              <h1 style={{ fontFamily: "'Playfair Display', serif", fontSize: 24, color: P.text, margin: "0 0 24px" }}>
+                {page === "bollette" && "\uD83E\uDDFE Bollette"}
+                {page === "metano" && "\u26FD Ripartizione Gas"}
+                {page === "franco" && "\uD83D\uDCBC Spese Correnti (Franco)"}
+                {page === "annalisa" && "\uD83D\uDC9D Donazioni (Annalisa)"}
+                {page === "stats" && "\uD83D\uDCCA Statistiche"}
+                {page === "utenti" && "\uD83D\uDC65 Gestione Utenti"}
+              </h1>
+            )}
+            {page === "home" && <HomePage onNavigate={setPage} />}
+            {page === "bollette" && <BolletteArchivePage data={bolletteData} setData={setBolletteData} isAdmin={isAdmin} />}
+            {page === "metano" && <MetanoPage data={metanoData} setData={setMetanoData} settings={metanoSettings} setSettings={setMetanoSettings} isAdmin={isAdmin} />}
+            {page === "franco" && <FondocassaPage data={francoData} setData={setFrancoData} title="Spese Correnti (Franco)" color={P.accent} colorLight={P.accentLight} otherName="Franco" isAnnalisa={false} voceOptions={voceOptions} setVoceOptions={setVoceOptions} isAdmin={isAdmin} />}
+            {page === "annalisa" && <FondocassaPage data={annalisaData} setData={setAnnalisaData} title="Donazioni (Annalisa)" color={P.blue} colorLight={P.blueLight} otherName="Franco" isAnnalisa={true} onTransfer={handleTransfer} voceOptions={voceOptions} setVoceOptions={setVoceOptions} isAdmin={isAdmin} />}
+            {page === "stats" && <StatistichePage francoData={francoData} annalisaData={annalisaData} cultoSettings={cultoSettings} setCultoSettings={setCultoSettings} voceOptions={voceOptions} />}
+            {page === "utenti" && isAdmin && <UserManagementPage />}
+          </main>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(React.createElement(App));
+  </script>
+</body>
+</html>
